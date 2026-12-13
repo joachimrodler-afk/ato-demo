@@ -13,11 +13,11 @@
   'use strict';
 
   // ---------- Feste Werte wie in main.cpp ----------
-  const FW = '2.5.0 (Demo)';
+  const FW = '2.6.0 (Demo)';
   const DUTY_MIN = 30, RAMP_MS = 1000, BLANK_MS = RAMP_MS + 500;
   const OVER_MA = 2200, OVER_MS = 500, OPEN_MA = 50, OPEN_MIN_MA = 20, FAULT_MS = 1000;
-  const BLOCK_FACTOR = 1.6, SAFETY_WET_MS = 5000, MODE_PULSE_MS = 1000, MODE_PAUSE_MS = 2000;
-  const SENSCAL_TIMEOUT_MS = 600000, CAL_RUN_MS = 5000, CAL_FROM_MS = 3000, CAL_ZERO_MS = 1000;
+  const BLOCK_FACTOR = 1.6, SAFETY_WET_MS = 5000;
+  const CAL_RUN_MS = 5000, CAL_FROM_MS = 3000, CAL_ZERO_MS = 1000;
   const NTFY_BLOCK_MS = 1800000, NTFY_STATUS_PER_DAY = 50, LOG_SIZE = 30, DAY_MS = 86400000;
   const LONG_PCT = 60, MAX_INTERRUPTED = 3;
 
@@ -52,7 +52,6 @@
     ntfyToday: 7, ntfySent: {}, dutyNow: 0, currentMa: 0, overSince: 0, faultKind: '', faultSince: 0,
     runSum: 0, runN: 0, runPeak: 0, longSent: false, u0Run: 251,
     calStep: 0, calStart: 0, calSum: 0, calN: 0, calMsg: '',
-    sensCal: false, sensCalLast: 0, modeStart: [-1e9, -1e9],
     physS1: true, physS2: false, s1Wet: true, s2Wet: false, s1Mv: 640, s2Mv: 2950, s2WetSince: 0, s2Armed: true,
     lastTick: performance.now()
   };
@@ -151,7 +150,6 @@
   }
   function setPump(on, reason) {
     if (on && T.alarm) { addLog('Pumpenstart blockiert: Alarm aktiv'); return; }
-    if (on && T.sensCal) { addLog('Pumpenstart gesperrt: Sensor-Kalibrierung'); return; }
     if (T.pump === on) return;
     if (on) {
       T.u0Run = CAL.u0Mv; T.startMs = now; T.overSince = 0; T.faultKind = ''; T.faultSince = now;
@@ -255,7 +253,6 @@
   function setCalMsg(m) { T.calMsg = m; addLog(m); }
   function startCal(step) {
     if (T.alarm) return setCalMsg('Kalibrierung nicht moeglich: Alarm aktiv');
-    if (T.sensCal) return setCalMsg('Kalibrierung nicht moeglich: Sensor-Kalibrierung offen');
     if (T.calStep) return setCalMsg('Kalibrierung laeuft bereits');
     if (step === 1) {
       if (T.pump) setPump(false, 'Nullabgleich');
@@ -329,20 +326,12 @@
   }
   function checkSafety() {
     if (!T.s2Wet) { T.s2WetSince = 0; T.s2Armed = true; return; }
-    if (T.sensCal) return;
     if (!T.s2WetSince) T.s2WetSince = now || 1;
     if (T.s2Armed && now - T.s2WetSince >= SAFETY_WET_MS) {
       T.s2Armed = false;
       raiseAlarm('safety', 5, 'rotating_light', 'Sicherheitssensor nass (Sensor 1 defekt/verstellt?)');
     }
   }
-  const modeBusy = (i) => now - T.modeStart[i] < MODE_PULSE_MS + MODE_PAUSE_MS;
-  function endSensCal(why) {
-    if (!T.sensCal) return;
-    T.sensCal = false; T.s2WetSince = 0;
-    addLog('Sensor-Kalibrierung beendet (' + why + ')');
-  }
-
   // ---------- Simulationsschritt (20 ms wie der Steuerungs-Task) ----------
   function step(dt) {
     now += dt;
@@ -363,12 +352,11 @@
     trendMax = Math.max(trendMax, T.currentMa);
     if (now - trendLast >= trendStep()) { trendLast = now; trend.push(trendMax); trendMax = 0; if (trend.length > 300) trend.shift(); }
     updateSensors();
-    if (T.sensCal && now - T.sensCalLast >= SENSCAL_TIMEOUT_MS) endSensCal('Zeitgrenze 10 min');
     checkSafety();
     updatePump();
     updateCal();
     if (T.alarm) { if (T.pump) setPump(false, 'Alarm: Notstopp'); }
-    else if (T.auto && !T.sensCal && !T.calStep && !T.pump) {
+    else if (T.auto && !T.calStep && !T.pump) {
       if (!T.s1Wet && !T.s2Wet) {
         if (!T.lowTimer) { T.lowTimer = true; T.lowSince = now; }
         if (now - T.lowSince >= P.hysteresisS * 1000 && now - T.lastStopMs >= P.cooldownS * 1000) {
@@ -407,9 +395,7 @@
       calStep: T.calStep, calMsg: T.calMsg,
       calWarn: CAL.iWetMa > 0 && CAL.iDryMa > 0 && (CAL.iWetMa - CAL.iDryMa) * 100 < CAL.iWetMa * 20,
       calOtherDuty: CAL.calDutyWet > 0 && CAL.calDutyWet !== P.dutyPct && (CAL.dryLimitMa > 0 || CAL.blockLimitMa > 0),
-      sensCal: T.sensCal,
-      sensCalLeftS: T.sensCal ? Math.floor((SENSCAL_TIMEOUT_MS - Math.min(SENSCAL_TIMEOUT_MS, now - T.sensCalLast)) / 1000) : 0,
-      modeBusy1: modeBusy(0), modeBusy2: modeBusy(1), ntfyOn: P.ntfyOn, ntfyToday: T.ntfyToday,
+      ntfyOn: P.ntfyOn, ntfyToday: T.ntfyToday,
       uptimeS: Math.floor(bootUptimeS + now / 1000), wifi: true, ssid: NET.ssid, ip: '192.168.1.50',
       rssi: -58 + Math.round(rnd(3)), ap: false, apName: 'ATO-Setup-DEMO', heap: 182000 + Math.round(rnd(2000)),
       version: FW,
@@ -444,19 +430,6 @@
       case 'cal_zero': startCal(1); break;
       case 'cal_wet': startCal(2); break;
       case 'cal_dry': startCal(3); break;
-      case 'senscal_start':
-        if (T.calStep) { addLog('Sensor-Kalibrierung: Strom-Kalibrierung laeuft'); break; }
-        if (T.pump) setPump(false, 'Sensor-Kalibrierung');
-        if (!T.sensCal) addLog('Sensor-Kalibrierung gestartet (Automatik gesperrt)');
-        T.sensCal = true; T.sensCalLast = now; T.lowTimer = false; break;
-      case 'senscal_end': endSensCal('Fertig'); break;
-      case 'mode1': case 'mode2': {
-        const i = c === 'mode1' ? 0 : 1;
-        if (!T.sensCal) { addLog('Stufe weiter nur in der Sensor-Kalibrierung'); break; }
-        T.sensCalLast = now;
-        if (modeBusy(i)) { addLog('Stufe weiter: bitte warten (Puls/Pause laeuft)'); break; }
-        T.modeStart[i] = now; addLog('Sensor ' + (i + 1) + ': Stufe weiter'); break;
-      }
       case 'res_full':
         RES.usedMl = 0; RES.lowSent = false; SIM.resMl = RES_CAP_ML;   // Demo: Kanister wirklich auffüllen
         setResMsg('Vorrat aufgefuellt (100 %)'); break;
@@ -465,7 +438,7 @@
     return true;
   }
   function flowCalStart(sec) {
-    if (T.alarm || T.pump || T.calStep || T.sensCal) return setResMsg('Messung Foerderleistung nicht moeglich (Pumpe laeuft, Alarm oder Kalibrierung)');
+    if (T.alarm || T.pump || T.calStep) return setResMsg('Messung Foerderleistung nicht moeglich (Pumpe laeuft, Alarm oder Kalibrierung)');
     RES.flowCalS = clamp(sec || 30, 10, 120); RES.flowCalDutyMs = 0; RES.flowCalResultMs = 0; RES.cupMl = 0; RES.flowCal = true;
     T.ignoreSensors = true; T.isCal = true;
     setPump(true, 'Messung Foerderleistung');
@@ -749,7 +722,6 @@ input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
 <section id="st" class="sec on">
  <div class="card alarm" id="alarmBox"><b class="bad">ALARM</b> &ndash; <span id="alarmMsg"></span>
   <div class="btns"><button class="b r" onclick="cmd('reset')">Alarm quittieren</button></div></div>
- <div class="card hint" id="scBox"><b class="warn">Sensor-Kalibrierung offen</b> &ndash; Automatik gesperrt. <a href="#" onclick="show('ca');return false" class="blue">zur Kalibrierung</a></div>
  <div class="hero">
   <div class="card scene"><svg viewBox="0 0 700 300" role="img" aria-label="Schema: Vorratsbeh&auml;lter, Pumpe, Schlauch und Aquarium mit Sensoren">
    <defs><clipPath id="tank"><rect x="300" y="60" width="270" height="215" rx="4"/></clipPath><clipPath id="res"><rect x="32" y="102" width="136" height="166" rx="10"/></clipPath>
@@ -844,15 +816,12 @@ input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
   <div id="fcDone" style="display:none"><label>Menge im Messbecher (ml)</label><div class="row"><input id="fcMl" type="number" min="1"><button class="b p" onclick="flowSet()">&Uuml;bernehmen</button></div></div>
  </div>
  <div class="card mt"><h2>Empfindlichkeit der Sensoren</h2>
-  <div class="msg">W&auml;hrend der Sensor-Kalibrierung ist die Automatik gesperrt (Pumpe aus). Ende mit &bdquo;Fertig&ldquo;, Taster oder nach 10 min ohne Bedienung. Jeder Druck auf &bdquo;Stufe weiter&ldquo; schaltet den Sensor eine von 4 Stufen weiter; die aktuelle Stufe kann nicht ausgelesen werden.</div>
-  <div class="btns"><button class="b p" id="bSc" onclick="cmd(S.sensCal?'senscal_end':'senscal_start')">Start</button></div>
-  <div id="scArea" style="display:none">
-   <div class="grid mt">
-    <div class="card"><div class="lbl">Sensor 1 (Sollpegel)</div><div class="val" id="cs1"></div><div class="btns"><button class="b" id="bM1" onclick="cmd('mode1')">Stufe weiter</button></div></div>
-    <div class="card"><div class="lbl">Sensor 2 (Sicherheit)</div><div class="val" id="cs2"></div><div class="btns"><button class="b" id="bM2" onclick="cmd('mode2')">Stufe weiter</button></div></div>
-   </div>
-   <div class="msg warn">Sensor 2 ist der Sicherheitssensor: nicht unempfindlicher einstellen als n&ouml;tig.</div>
-   <div class="msg" id="scLeft"></div></div></div>
+  <div class="msg">Die Empfindlichkeit wird nur am Sensor selbst eingestellt: hintere Abdeckung abschrauben, Drehregler mit kleinem Schraubendreher verstellen (gegen den Uhrzeigersinn = empfindlicher). Die Einstellung bleibt im Sensor erhalten. Zum Einstellen am Becken vorher auf &bdquo;Manuell&ldquo; schalten.</div>
+  <div class="grid mt">
+   <div class="card"><div class="lbl">Sensor 1 (Sollpegel)</div><div class="val" id="cs1"></div></div>
+   <div class="card"><div class="lbl">Sensor 2 (Sicherheit)</div><div class="val" id="cs2"></div></div>
+  </div>
+  <div class="msg warn">Sensor 2 ist der Sicherheitssensor: nicht unempfindlicher einstellen als n&ouml;tig.</div></div>
 </section>
 <section id="cf" class="sec">
  <div class="card"><h2>Nachf&uuml;llung</h2>
@@ -904,7 +873,7 @@ function sens(el,n,wet,mv){el.innerHTML=(n?'<span class="lbl">'+n+'</span> ':'')
 async function poll(){try{const r=await fetch('/api/state');S=await r.json();render()}catch(e){$('wifi').textContent='keine Verbindung zum ATO';$('led').className='led'}}
 function led(){let c='g',m='',t='bereit';
  if(S.alarm){c='r';m='blink';t='Alarm'}else if(S.ota){c='o';m='fast';t='Update'}else if(S.ap){c='o';m='blink';t='Setup-Zugangspunkt'}
- else if(S.pump){c='g';m='fast';t='Pumpe läuft'}else if(!S.auto||S.sensCal){c='o';t=S.sensCal?'Sensor-Kalibrierung':'Automatik aus'}else if(!S.wifi){m='pause';t='bereit, kein WLAN'}
+ else if(S.pump){c='g';m='fast';t='Pumpe läuft'}else if(!S.auto){c='o';t='Automatik aus'}else if(!S.wifi){m='pause';t='bereit, kein WLAN'}
  $('led').className='led '+c+' '+m;$('ledTxt').textContent='LED: '+t}
 function scene(){
  let y=S.s2?97:S.s1?124:137;if(typeof S.levelMm=='number')y=Math.max(70,Math.min(200,130-S.levelMm*20));
@@ -919,13 +888,12 @@ function scene(){
 function render(){
  led();scene();
  $('alarmBox').style.display=S.alarm?'block':'none';$('alarmMsg').textContent=S.alarmMsg;
- $('scBox').style.display=S.sensCal?'block':'none';
  $('pump').innerHTML=S.ota?'<span class="warn">Update</span>':S.pump?'<span class="blue">l&auml;uft</span>':'aus';
  $('pumpBar').style.width=S.pump?Math.min(100,S.pumpRunS*100/S.maxPumpS)+'%':'0';
  $('pumpInfo').textContent=S.pump?(S.pumpManual?'manuell, ':'')+S.pumpRunS+' / '+S.maxPumpS+' s, Tastgrad '+S.dutyNow+' %':'max. '+S.maxPumpS+' s, Tastgrad '+S.dutyPct+' %';
  $('cur').textContent=amp(S.currentMa);
  $('curInfo').textContent=S.lastMeanMa>=0?'letzter Lauf: Mittel '+amp(S.lastMeanMa)+', max '+amp(S.lastPeakMa):'';
- $('mode').innerHTML=S.sensCal?'<span class="warn">gesperrt</span>':S.auto?'<span class="ok">Automatik</span>':'<span class="warn">Manuell</span>';
+ $('mode').innerHTML=S.auto?'<span class="ok">Automatik</span>':'<span class="warn">Manuell</span>';
  $('modeBtn').textContent=S.auto?'Automatik aus':'Automatik ein';
  sens($('s1'),'S1',S.s1,S.s1Mv);sens($('s2'),'S2',S.s2,S.s2Mv);sens($('cs1'),'',S.s1,S.s1Mv);sens($('cs2'),'',S.s2,S.s2Mv);
  $('last').textContent=S.lastRefillAgoS<0?'noch keins':'vor '+dur(S.lastRefillAgoS);
@@ -945,10 +913,7 @@ function render(){
  $('calMsg').textContent=S.calMsg;
  $('calWarn').textContent=(S.calWarn?'Wasser und trocken liegen weniger als 20 % auseinander: Trockenlauferkennung unsicher. ':'')+
   (S.calOtherDuty?'Kalibrierung bei anderem Tastgrad ('+S.calDutyWet+' %) – neu kalibrieren empfohlen.':'');
- const busy=S.calStep>0||S.sensCal||S.alarm||S.ota;['bZero','bWet','bDry'].forEach(b=>$(b).disabled=busy);
- $('bSc').textContent=S.sensCal?'Fertig':'Sensor-Kalibrierung starten';
- $('scArea').style.display=S.sensCal?'block':'none';
- $('bM1').disabled=S.modeBusy1;$('bM2').disabled=S.modeBusy2;
+ const busy=S.calStep>0||S.alarm||S.ota;['bZero','bWet','bDry'].forEach(b=>$(b).disabled=busy);
 const rp=S.resPct;$('resV').innerHTML=rp>=0?(rp<=S.resLowPct?'<span class="warn">'+rp+' %</span>':rp+' %'):'<span class="lbl">nicht eingerichtet</span>';
  $('resBar').style.width=rp>=0?rp+'%':'0';$('resBar').style.background=rp>=0&&rp<=S.resLowPct?'var(--warn)':'';
  const left=Math.max(0,S.resCapMl-S.resUsedMl),dl=daysLeft(left);
@@ -959,7 +924,6 @@ const rp=S.resPct;$('resV').innerHTML=rp>=0?(rp<=S.resLowPct?'<span class="warn"
  $('rDays').textContent=dl||'\u2013';$('resMsg').textContent=S.resMsg||'';
  $('bFc').disabled=S.flowCal||S.pump||S.alarm||S.calStep>0;$('bFc').textContent=S.flowCal?'Messung l\u00e4uft \u2026 '+S.pumpRunS+' / '+S.flowCalS+' s':'Messung starten';
  $('fcDone').style.display=S.flowCalDone?'block':'none';
- $('scLeft').textContent=S.sensCal?'Endet automatisch in '+dur(S.sensCalLeftS)+' ohne Bedienung.':'';
 }
 async function loadTrend(){try{const r=await fetch('/api/trend');if(!r.ok)return;const j=await r.json();TR=j.ma||[];TI=j.intervalS||1;drawTrend()}catch(e){}}
 function drawTrend(){
