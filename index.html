@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8">
+<script>
+// Demo-Simulation für die Weboberfläche ATO v2 (ohne ESP), README Punkt 18 und Abschnitt "Web-API".
+//
+// Ersetzt window.fetch für /api/... und /update und bildet die Steuerung der Firmware 2.3.1
+// nach (Logik und Texte wie main.cpp): Pegel sinkt durch Verdunstung, Automatik füllt nach,
+// Pumpenstrom mit Sanftanlauf, Stromüberwachung, Sicherheitssensor, Strom- und Sensor-
+// Kalibrierung, ntfy-Sperrzeit und Tageslimit. Die Demo-Leiste oben schaltet Fehlerfälle und
+// Zeitraffer und zeigt die ntfy-Meldungen. Nichts wird gespeichert oder gesendet; Neuladen
+// setzt alles zurück. Wird von demo_bauen.py vor das Skript der Weboberfläche gesetzt.
+(function () {
+  'use strict';
+
+  // ---------- Feste Werte wie in main.cpp ----------
+  const FW = '2.4.0 (Demo)';
+  const DUTY_MIN = 30, RAMP_MS = 1000, BLANK_MS = RAMP_MS + 500;
+  const OVER_MA = 2200, OVER_MS = 500, OPEN_MA = 50, OPEN_MIN_MA = 20, FAULT_MS = 1000;
+  const BLOCK_FACTOR = 1.6, SAFETY_WET_MS = 5000, MODE_PULSE_MS = 1000, MODE_PAUSE_MS = 2000;
+  const SENSCAL_TIMEOUT_MS = 600000, CAL_RUN_MS = 5000, CAL_FROM_MS = 3000, CAL_ZERO_MS = 1000;
+  const NTFY_BLOCK_MS = 1800000, NTFY_STATUS_PER_DAY = 50, LOG_SIZE = 30, DAY_MS = 86400000;
+  const LONG_PCT = 60, MAX_INTERRUPTED = 3;
+
+  // ---------- Physik der Simulation (Becken 60 x 30 cm: 1 mm Pegel = 180 ml) ----------
+  const ML_PER_MM = 180;
+  const EVAP_DAY_MM_H = 0.30, EVAP_NIGHT_MM_H = 0.10;   // Licht 10-22 Uhr
+  const FLOW_MM_S = 0.03;                               // Dosierpumpe bei 100 % (ca. 5,4 ml/s)
+  const S1_WET_MM = 0.3, S1_DRY_MM = 0.0;               // Sensor 1 mit Schalthysterese
+  const S2_WET_MM = 1.5, S2_DRY_MM = 1.2;               // Sensor 2 (Sicherheit)
+  const I_WET_MA = 650, I_DRY_MA = 380;                 // bei 100 %
+  const RES_CAP_ML = 10000;
+
+  const P = { maxPumpS: 90, hysteresisS: 5, cooldownS: 60, maxDailyPumpS: 600, invert: false,
+              swapLed: false, dutyPct: 100, vinDeciV: 110, ntfyOn: true, ntfyTopic: 'ATO-Demo' };
+  const NET = { host: 'aquarium-ato', ssid: 'Demo-WLAN', webPassSet: false };
+  const CAL = { u0Mv: 251, calDutyWet: 100, calDutyDry: 100, iWetMa: 650, iDryMa: 380,
+                dryLimitMa: 515, blockLimitMa: 1040 };
+  // Zustand der simulierten Anlage (nicht Teil der Firmware)
+  const SIM = { level: 0.2, resMl: 6400, clog: 0, clogGrow: 0, hoseOff: false, unplugged: false,
+                speed: 60, scen: 'normal' };
+
+  const bootUptimeS = 3 * 3600 + 12 * 60;     // Demo startet nicht bei 0
+  const realStart = Date.now();
+  let now = 0;                                // Simulationszeit in ms seit Demo-Start
+  const T = {                                 // Steuerungszustand
+    pump: false, ignoreSensors: false, isCal: false, startMs: 0, lastStopMs: 0, anyRefill: true,
+    lastRefillMs: 10000, lastMeanMa: 652, lastPeakMa: 668, alarm: false, alarmMsg: '', auto: true,
+    lowTimer: false, lowSince: 0, dayStart: 0, pumpTodayMs: 7 * 11000, refillsToday: 7,
+    ntfyToday: 7, ntfySent: {}, dutyNow: 0, currentMa: 0, overSince: 0, faultKind: '', faultSince: 0,
+    runSum: 0, runN: 0, runPeak: 0, longSent: false, u0Run: 251,
+    calStep: 0, calStart: 0, calSum: 0, calN: 0, calMsg: '',
+    sensCal: false, sensCalLast: 0, modeStart: [-1e9, -1e9],
+    physS1: true, physS2: false, s1Wet: true, s2Wet: false, s1Mv: 640, s2Mv: 2950, s2WetSince: 0, s2Armed: true,
+    lastTick: performance.now()
+  };
+  T.lastStopMs = -50000;
+  const log = [];
+  const ntfyList = [];
+  const trend = []; let trendLast = 0, trendMax = 0;
+  // Im Zeitraffer fasst ein Punkt mehrere Sekunden zusammen (Maximum), damit Pumpenläufe sichtbar bleiben
+  const trendStep = () => Math.max(1000, Math.round(SIM.speed / 4) * 1000);
+  const hours = {}, days = {};                 // Nachfüllungen je Stunde / Tag (Schlüssel: Stunde seit 1970, JJJJMMTT)
+  const dayKey = (ms) => { const d = new Date(ms); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); };
+  function histAdd(ranMs, atMs) {
+    const t = atMs === undefined ? epochNow() : atMs, h = Math.floor(t / 3600000), d = dayKey(t), sec = Math.floor(ranMs / 1000);
+    (hours[h] = hours[h] || { n: 0, s: 0 }).n++; hours[h].s += sec;
+    (days[d] = days[d] || { n: 0, s: 0 }).n++; days[d].s += sec;
+  }
+  function hist() {
+    const t = epochNow(), nowH = Math.floor(t / 3600000), wd = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+    const hrs = [], dys = [];
+    for (let k = 23; k >= 0; k--) { const id = nowH - k, x = hours[id] || { n: 0, s: 0 }; hrs.push({ h: new Date(id * 3600000).getHours(), n: x.n, s: x.s }); }
+    for (let k = 6; k >= 0; k--) {
+      const dt = new Date(t - k * DAY_MS), x = days[dayKey(dt.getTime())] || { n: 0, s: 0 };
+      dys.push({ d: wd[dt.getDay()] + ' ' + pad(dt.getDate()) + '.' + pad(dt.getMonth() + 1) + '.', n: x.n, s: x.s });
+    }
+    return { clock: true, hours: hrs, days: dys };
+  }
+
+  // ---------- Hilfsfunktionen ----------
+  const rnd = (a) => (Math.random() * 2 - 1) * a;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const pad = (n) => String(n).padStart(2, '0');
+  function epochNow() { return realStart + now; }
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '. ' + pad(d.getHours()) + ':' +
+           pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function addLog(text, atMs) {
+    const t = atMs === undefined ? now : atMs;
+    log.unshift({ up: Math.floor(bootUptimeS + t / 1000), time: fmtTime(realStart + t), text: text.slice(0, 55) });
+    if (log.length > LOG_SIZE) log.length = LOG_SIZE;
+  }
+  function ntfy(prio, tags, body) {
+    if (!P.ntfyOn) return;
+    ntfyList.unshift({ time: fmtTime(epochNow()), prio, tags, body });
+    if (ntfyList.length > 20) ntfyList.length = 20;
+    renderPanel();
+  }
+  function notifyAlarm(kind, prio, tags, text) {
+    if (T.ntfySent[kind] !== undefined && now - T.ntfySent[kind] < NTFY_BLOCK_MS) return;
+    T.ntfySent[kind] = now;
+    ntfy(prio, tags, (kind === 'long' ? 'Hinweis: ' : 'ALARM: ') + text);
+  }
+  const scale = (v, duty) => Math.trunc(v * duty / 100);
+  const scaleCal = (lim, duty) => (lim <= 0 || !CAL.calDutyWet) ? 0 : Math.trunc(lim * duty / CAL.calDutyWet);
+
+  // ---------- Pumpe ----------
+  function raiseAlarm(kind, prio, tags, msg) {
+    if (T.alarm) { setPump(false, msg); return; }
+    T.alarm = true; T.alarmMsg = msg.slice(0, 63);
+    setPump(false, msg);
+    addLog('ALARM: ' + msg);
+    notifyAlarm(kind, prio, tags, msg);
+  }
+  function clearAlarm(src) {
+    const old = T.alarmMsg;
+    T.alarm = false; T.alarmMsg = ''; T.lowTimer = false;
+    addLog('Alarm quittiert (' + src + ')');
+    ntfy(3, 'white_check_mark', 'Alarm quittiert (' + src + '): ' + old);
+  }
+  function setPump(on, reason) {
+    if (on && T.alarm) { addLog('Pumpenstart blockiert: Alarm aktiv'); return; }
+    if (on && T.sensCal) { addLog('Pumpenstart gesperrt: Sensor-Kalibrierung'); return; }
+    if (T.pump === on) return;
+    if (on) {
+      T.u0Run = CAL.u0Mv; T.startMs = now; T.overSince = 0; T.faultKind = ''; T.faultSince = now;
+      T.runSum = 0; T.runN = 0; T.runPeak = 0; T.longSent = false; T.pump = true;
+      T.dutyNow = Math.min(P.dutyPct, DUTY_MIN);
+      addLog('Pumpe AN: ' + reason);
+      return;
+    }
+    T.pump = false; T.dutyNow = 0;
+    const ran = now - T.startMs;
+    T.lastStopMs = now; T.lastRefillMs = ran; T.anyRefill = true; T.pumpTodayMs += ran;
+    T.refillsToday++; T.lowTimer = false;
+    if (!T.isCal) { histAdd(ran); if (SIM.clogGrow) SIM.clog = Math.min(1.2, SIM.clog + SIM.clogGrow); }
+    T.lastMeanMa = T.runN ? Math.trunc(T.runSum / T.runN) : -1;
+    T.lastPeakMa = T.runN ? T.runPeak : -1;
+    addLog('Pumpe AUS: ' + reason);
+    addLog('Lauf ' + Math.floor(ran / 1000) + ' s, Mittel ' + T.lastMeanMa + ' mA, max ' + T.lastPeakMa + ' mA');
+    if (T.isCal) finishCalRun(reason);
+    else if (T.ntfyToday < NTFY_STATUS_PER_DAY) {
+      T.ntfyToday++;
+      ntfy(2, 'droplet', 'Nachfüllung beendet: ' + Math.floor(ran / 1000) + ' s, Grund: ' + reason +
+           (T.lastMeanMa >= 0 ? ', Strom Mittel ' + T.lastMeanMa + ' mA' : ''));
+    }
+    T.isCal = false;
+  }
+  function startPump(reason, ignore) { T.ignoreSensors = ignore; T.isCal = false; setPump(true, reason); }
+
+  // Pumpenstrom (Mittelwert hinter R13/C7) aus Zustand der simulierten Pumpe
+  function pumpCurrent(ran) {
+    if (!T.pump) return Math.max(0, Math.round(rnd(3)));
+    if (SIM.unplugged) return Math.max(0, Math.round(rnd(4)));
+    const dry = SIM.resMl <= 0 || T.calStep === 3;
+    let base = dry ? I_DRY_MA : I_WET_MA * (1 + SIM.clog);
+    let i = base * T.dutyNow / 100;
+    if (ran < 400) i *= 1 + 1.5 * (1 - ran / 400);   // Anlauf
+    return Math.max(0, Math.round(i + rnd(12)));
+  }
+  // Förderleistung in mm Pegel je s (0 bei leerem Vorrat, verstopft weniger)
+  function flowMmS() {
+    if (!T.pump || SIM.unplugged || SIM.resMl <= 0) return 0;
+    return FLOW_MM_S * T.dutyNow / 100 * Math.max(0.15, 1 - 0.7 * SIM.clog);
+  }
+
+  function checkCurrentRunning(ran) {
+    const overLim = scale(OVER_MA, T.dutyNow);
+    if (T.currentMa > overLim) {
+      if (!T.overSince) T.overSince = now || 1;
+      if (now - T.overSince >= OVER_MS) {
+        raiseAlarm('over', 5, 'rotating_light', 'Ueberstrom ' + T.currentMa + ' mA (Grenze ' + overLim + ' mA)');
+        return;
+      }
+    } else T.overSince = 0;
+    if (ran < BLANK_MS) return;
+    T.runSum += T.currentMa; T.runN++; T.runPeak = Math.max(T.runPeak, T.currentMa);
+    if (T.isCal) return;
+    const openLim = Math.max(scale(OPEN_MA, T.dutyNow), OPEN_MIN_MA);
+    const dryLim = scaleCal(CAL.dryLimitMa, T.dutyNow), blkLim = scaleCal(CAL.blockLimitMa, T.dutyNow);
+    let kind = '';
+    if (T.currentMa < openLim) kind = 'open';
+    else if (dryLim > 0 && T.currentMa < dryLim) kind = 'dry';
+    else if (blkLim > 0 && T.currentMa > blkLim) kind = 'block';
+    if (kind !== T.faultKind) { T.faultKind = kind; T.faultSince = now; }
+    if (kind && now - T.faultSince >= FAULT_MS) {
+      if (kind === 'open') raiseAlarm('open', 4, 'warning', 'Unterbrechung: ' + T.currentMa + ' mA (Pumpe angeschlossen?)');
+      else if (kind === 'dry') raiseAlarm('dry', 4, 'warning', 'Trockenlauf: ' + T.currentMa + ' mA < ' + dryLim + ' mA');
+      else raiseAlarm('block', 4, 'warning', 'Blockade: ' + T.currentMa + ' mA > ' + blkLim + ' mA');
+    }
+  }
+
+  function updatePump() {
+    if (!T.pump) return;
+    const ran = now - T.startMs;
+    const target = P.dutyPct;
+    T.dutyNow = (target > DUTY_MIN && ran < RAMP_MS) ? Math.trunc(DUTY_MIN + (target - DUTY_MIN) * ran / RAMP_MS) : target;
+    checkCurrentRunning(ran);
+    if (!T.pump) return;
+    if (ran > P.maxPumpS * 1000) { raiseAlarm('maxrun', 4, 'warning', 'Max. Pumpzeit ueberschritten'); return; }
+    if (P.maxDailyPumpS > 0 && T.pumpTodayMs + ran > P.maxDailyPumpS * 1000) {
+      raiseAlarm('maxday', 4, 'warning', 'Max. Pumpzeit pro Tag ueberschritten'); return;
+    }
+    if (!T.isCal && !T.longSent && ran > P.maxPumpS * 10 * LONG_PCT) {
+      T.longSent = true;
+      const m = 'Nachfuellung ungewoehnlich lang (> ' + Math.trunc(P.maxPumpS * LONG_PCT / 100) + ' s)';
+      addLog(m); notifyAlarm('long', 3, 'hourglass', m);
+    }
+    if (!T.ignoreSensors) {
+      if (T.isCal) { if (T.s2Wet) setPump(false, 'Sicherheitssensor nass'); }
+      else if (T.s1Wet || T.s2Wet) setPump(false, 'Nachgefuellt (Sensor nass)');
+    }
+  }
+
+  // ---------- Kalibrierung ----------
+  function setCalMsg(m) { T.calMsg = m; addLog(m); }
+  function startCal(step) {
+    if (T.alarm) return setCalMsg('Kalibrierung nicht moeglich: Alarm aktiv');
+    if (T.sensCal) return setCalMsg('Kalibrierung nicht moeglich: Sensor-Kalibrierung offen');
+    if (T.calStep) return setCalMsg('Kalibrierung laeuft bereits');
+    if (step === 1) {
+      if (T.pump) setPump(false, 'Nullabgleich');
+      T.calStep = 1; T.calStart = now; T.calSum = 0; T.calN = 0;
+      return setCalMsg('Nullabgleich laeuft ...');
+    }
+    if (step === 3 && CAL.iWetMa <= 0) return setCalMsg('Zuerst die Messung mit Wasser machen');
+    if (T.pump) setPump(false, 'Kalibrierung');
+    T.calStep = step; T.calStart = now; T.calSum = 0; T.calN = 0; T.ignoreSensors = false; T.isCal = true;
+    setPump(true, step === 2 ? 'Kalibrierung mit Wasser' : 'Kalibrierung trocken');
+    if (!T.pump) { T.isCal = false; T.calStep = 0; return; }
+    setCalMsg(step === 2 ? 'Messung mit Wasser laeuft (5 s) ...' : 'Messung trocken laeuft (5 s) ...');
+  }
+  function evaluateCal() {
+    const step = T.calStep; T.calStep = 0;
+    if (!T.calN) return setCalMsg('Kalibrierung: keine Messwerte');
+    const ma = Math.trunc(T.calSum / T.calN);
+    const openLim = Math.max(scale(OPEN_MA, P.dutyPct), OPEN_MIN_MA);
+    if (ma < openLim) return setCalMsg('Kalibrierung ungueltig: nur ' + ma + ' mA (Pumpe angeschlossen?)');
+    if (step === 2) {
+      CAL.iWetMa = ma; CAL.calDutyWet = P.dutyPct;
+      CAL.blockLimitMa = Math.min(Math.trunc(ma * BLOCK_FACTOR), scale(OVER_MA, P.dutyPct));
+      if (CAL.iDryMa > 0 && CAL.calDutyDry === CAL.calDutyWet && CAL.iDryMa < ma) CAL.dryLimitMa = Math.trunc((ma + CAL.iDryMa) / 2);
+      else { CAL.iDryMa = 0; CAL.calDutyDry = 0; CAL.dryLimitMa = 0; }
+      setCalMsg('Mit Wasser: ' + ma + ' mA bei ' + P.dutyPct + ' %, Blockade ab ' + CAL.blockLimitMa + ' mA');
+    } else {
+      if (P.dutyPct !== CAL.calDutyWet) return setCalMsg('Tastgrad geaendert: zuerst erneut mit Wasser messen');
+      if (ma >= CAL.iWetMa) return setCalMsg('Trocken ' + ma + ' mA nicht kleiner als mit Wasser ' + CAL.iWetMa + ' mA - nicht uebernommen');
+      CAL.iDryMa = ma; CAL.calDutyDry = P.dutyPct; CAL.dryLimitMa = Math.trunc((CAL.iWetMa + ma) / 2);
+      setCalMsg('Trocken: ' + ma + ' mA, Trockenlauf unter ' + CAL.dryLimitMa + ' mA');
+    }
+  }
+  function finishCalRun(reason) {
+    if (T.calStep !== 2 && T.calStep !== 3) return;
+    if (now - T.calStart + 20 >= CAL_RUN_MS) evaluateCal();
+    else { T.calStep = 0; setCalMsg('Kalibrierung abgebrochen: ' + reason); }
+  }
+  function updateCal() {
+    if (T.calStep === 1) {
+      if (T.pump) { T.calStep = 0; return setCalMsg('Nullabgleich abgebrochen: Pumpe laeuft'); }
+      T.calSum += CAL.u0Mv + rnd(2); T.calN++;
+      if (now - T.calStart >= CAL_ZERO_MS) {
+        T.calStep = 0;
+        const mv = Math.round(T.calSum / T.calN);
+        CAL.u0Mv = mv; T.u0Run = mv;
+        setCalMsg('Nullabgleich ok: ' + mv + ' mV');
+      }
+    } else if (T.calStep === 2 || T.calStep === 3) {
+      if (!T.pump) return;
+      const ran = now - T.startMs;
+      if (ran >= CAL_FROM_MS) { T.calSum += T.currentMa; T.calN++; }
+      if (ran >= CAL_RUN_MS) setPump(false, 'Kalibrierung fertig');
+    }
+  }
+
+  // ---------- Sensoren ----------
+  function updateSensors() {
+    const lv = SIM.level;
+    let phys1 = T.physS1 === undefined ? lv > S1_WET_MM : T.physS1;
+    if (lv > S1_WET_MM) phys1 = true; else if (lv < S1_DRY_MM) phys1 = false;
+    T.physS1 = phys1;
+    let phys2 = T.physS2 || false;
+    if (lv > S2_WET_MM) phys2 = true; else if (lv < S2_DRY_MM) phys2 = false;
+    T.physS2 = phys2;
+    // Sensor zieht bei Wasser auf LOW (ca. 0,65 V), sonst High (ADC begrenzt bei ca. 2,95 V)
+    T.s1Mv = Math.round((phys1 ? 640 : 2950) + rnd(15));
+    T.s2Mv = Math.round((phys2 ? 650 : 2950) + rnd(15));
+    const w1 = P.invert ? !phys1 : phys1, w2 = P.invert ? !phys2 : phys2;
+    if (w1 !== T.s1Wet) { T.s1Wet = w1; addLog(w1 ? 'Sensor 1 nass' : 'Sensor 1 trocken'); }
+    if (w2 !== T.s2Wet) { T.s2Wet = w2; addLog(w2 ? 'Sensor 2 nass' : 'Sensor 2 trocken'); }
+  }
+  function checkSafety() {
+    if (!T.s2Wet) { T.s2WetSince = 0; T.s2Armed = true; return; }
+    if (T.sensCal) return;
+    if (!T.s2WetSince) T.s2WetSince = now || 1;
+    if (T.s2Armed && now - T.s2WetSince >= SAFETY_WET_MS) {
+      T.s2Armed = false;
+      raiseAlarm('safety', 5, 'rotating_light', 'Sicherheitssensor nass (Sensor 1 defekt/verstellt?)');
+    }
+  }
+  const modeBusy = (i) => now - T.modeStart[i] < MODE_PULSE_MS + MODE_PAUSE_MS;
+  function endSensCal(why) {
+    if (!T.sensCal) return;
+    T.sensCal = false; T.s2WetSince = 0;
+    addLog('Sensor-Kalibrierung beendet (' + why + ')');
+  }
+
+  // ---------- Simulationsschritt (20 ms wie der Steuerungs-Task) ----------
+  function step(dt) {
+    now += dt;
+    if (now - T.dayStart >= DAY_MS) { T.dayStart = now; T.pumpTodayMs = 0; T.refillsToday = 0; T.ntfyToday = 0; }
+    // Wasserstand: Verdunstung je nach Tageszeit, Nachfüllung aus dem Vorrat
+    const hr = new Date(epochNow()).getHours();
+    SIM.level -= (hr >= 10 && hr < 22 ? EVAP_DAY_MM_H : EVAP_NIGHT_MM_H) / 3600 * dt / 1000;
+    const f = T.calStep === 3 ? 0 : flowMmS();
+    if (f > 0) {
+      const ml = f * ML_PER_MM * dt / 1000;
+      SIM.resMl = Math.max(0, SIM.resMl - ml);
+      if (!SIM.hoseOff) SIM.level += f * dt / 1000;   // Schlauch abgerutscht: Wasser landet daneben
+    }
+    SIM.level = clamp(SIM.level, -5, 3);
+    T.currentMa = pumpCurrent(now - T.startMs);
+    trendMax = Math.max(trendMax, T.currentMa);
+    if (now - trendLast >= trendStep()) { trendLast = now; trend.push(trendMax); trendMax = 0; if (trend.length > 300) trend.shift(); }
+    updateSensors();
+    if (T.sensCal && now - T.sensCalLast >= SENSCAL_TIMEOUT_MS) endSensCal('Zeitgrenze 10 min');
+    checkSafety();
+    updatePump();
+    updateCal();
+    if (T.alarm) { if (T.pump) setPump(false, 'Alarm: Notstopp'); }
+    else if (T.auto && !T.sensCal && !T.calStep && !T.pump) {
+      if (!T.s1Wet && !T.s2Wet) {
+        if (!T.lowTimer) { T.lowTimer = true; T.lowSince = now; }
+        if (now - T.lowSince >= P.hysteresisS * 1000 && now - T.lastStopMs >= P.cooldownS * 1000) {
+          T.lowTimer = false; startPump('Automatisch nachfuellen', false);
+        }
+      } else T.lowTimer = false;
+    } else if (!T.pump) T.lowTimer = false;
+  }
+  function tick() {
+    const t = performance.now();
+    let real = Math.min(1000, t - T.lastTick);
+    T.lastTick = t;
+    // Während die Pumpe läuft, höchstens 10x, damit man den Lauf sieht
+    let simDt = real * SIM.speed;
+    while (simDt > 0) {
+      const d = Math.min(20, simDt); step(d);
+      simDt -= d;
+      if (T.pump && SIM.speed > 10) simDt = Math.min(simDt, (real * 10) - d);
+    }
+    renderPanel();
+  }
+
+  // ---------- API ----------
+  function state() {
+    const ran = T.pump ? now - T.startMs : 0;
+    return {
+      pump: T.pump, pumpManual: T.pump && T.ignoreSensors, pumpRunS: Math.floor(ran / 1000), maxPumpS: P.maxPumpS,
+      auto: T.auto, alarm: T.alarm, alarmMsg: T.alarmMsg, s1: T.s1Wet, s2: T.s2Wet, s1Mv: T.s1Mv, s2Mv: T.s2Mv,
+      lastRefillS: Math.floor(T.lastRefillMs / 1000),
+      lastRefillAgoS: T.anyRefill ? Math.floor((now - T.lastStopMs) / 1000) : -1,
+      lastMeanMa: T.lastMeanMa, lastPeakMa: T.lastPeakMa, refillsToday: T.refillsToday,
+      pumpTodayS: Math.floor((T.pumpTodayMs + ran) / 1000), maxDailyPumpS: P.maxDailyPumpS, ota: false,
+      currentMa: T.currentMa, dutyNow: T.dutyNow, dutyPct: P.dutyPct, vinDeciV: P.vinDeciV,
+      u0Mv: T.pump ? T.u0Run : CAL.u0Mv, calU0Mv: CAL.u0Mv, calDutyWet: CAL.calDutyWet, calDutyDry: CAL.calDutyDry,
+      iWetMa: CAL.iWetMa, iDryMa: CAL.iDryMa, dryLimitMa: CAL.dryLimitMa, blockLimitMa: CAL.blockLimitMa,
+      calStep: T.calStep, calMsg: T.calMsg,
+      calWarn: CAL.iWetMa > 0 && CAL.iDryMa > 0 && (CAL.iWetMa - CAL.iDryMa) * 100 < CAL.iWetMa * 20,
+      calOtherDuty: CAL.calDutyWet > 0 && CAL.calDutyWet !== P.dutyPct && (CAL.dryLimitMa > 0 || CAL.blockLimitMa > 0),
+      sensCal: T.sensCal,
+      sensCalLeftS: T.sensCal ? Math.floor((SENSCAL_TIMEOUT_MS - Math.min(SENSCAL_TIMEOUT_MS, now - T.sensCalLast)) / 1000) : 0,
+      modeBusy1: modeBusy(0), modeBusy2: modeBusy(1), ntfyOn: P.ntfyOn, ntfyToday: T.ntfyToday,
+      uptimeS: Math.floor(bootUptimeS + now / 1000), wifi: true, ssid: NET.ssid, ip: '192.168.1.50',
+      rssi: -58 + Math.round(rnd(3)), ap: false, apName: 'ATO-Setup-DEMO', heap: 182000 + Math.round(rnd(2000)),
+      version: FW,
+      levelMm: Math.round(SIM.level * 100) / 100, resPct: Math.round(SIM.resMl * 100 / RES_CAP_ML)
+    };
+  }
+  function config() {
+    return { maxPumpS: P.maxPumpS, hysteresisS: P.hysteresisS, cooldownS: P.cooldownS, maxDailyPumpS: P.maxDailyPumpS,
+             invert: P.invert, swapLed: P.swapLed, dutyPct: P.dutyPct, vin: P.vinDeciV / 10, ntfyOn: P.ntfyOn,
+             ntfyTopic: P.ntfyTopic, dryLimitMa: CAL.dryLimitMa, blockLimitMa: CAL.blockLimitMa,
+             host: NET.host, ssid: NET.ssid, webPassSet: NET.webPassSet };
+  }
+  // Zahl wie argClamp() in main.cpp: fehlt das Feld, bleibt der alte Wert; sonst begrenzen
+  function argClamp(f, name, cur, lo, hi) {
+    if (!f.has(name)) return cur;
+    const v = parseInt(f.get(name), 10);
+    return clamp(isNaN(v) ? 0 : v, lo, hi);
+  }
+  const toInt = (s) => { const v = parseInt(s || '', 10); return isNaN(v) ? 0 : v; };
+
+  function command(c) {
+    switch (c) {
+      case 'pump_on': if (!T.calStep) { if (T.alarm) clearAlarm('manueller Start'); startPump('Manueller Start', true); } break;
+      case 'refill': if (!T.pump && !T.calStep) { if (T.alarm) clearAlarm('Nachfuellen'); startPump('Nachfuellen von Hand', false); } break;
+      case 'pump_off': setPump(false, 'Manueller Stopp'); if (T.calStep === 1) { T.calStep = 0; setCalMsg('Nullabgleich abgebrochen'); } break;
+      case 'auto': if (!T.auto) { T.auto = true; addLog('Modus AUTO'); } break;
+      case 'manual': if (T.auto) { T.auto = false; addLog('Modus MANUELL'); } break;
+      case 'reset': if (T.alarm) clearAlarm('Web'); break;
+      case 'cal_zero': startCal(1); break;
+      case 'cal_wet': startCal(2); break;
+      case 'cal_dry': startCal(3); break;
+      case 'senscal_start':
+        if (T.calStep) { addLog('Sensor-Kalibrierung: Strom-Kalibrierung laeuft'); break; }
+        if (T.pump) setPump(false, 'Sensor-Kalibrierung');
+        if (!T.sensCal) addLog('Sensor-Kalibrierung gestartet (Automatik gesperrt)');
+        T.sensCal = true; T.sensCalLast = now; T.lowTimer = false; break;
+      case 'senscal_end': endSensCal('Fertig'); break;
+      case 'mode1': case 'mode2': {
+        const i = c === 'mode1' ? 0 : 1;
+        if (!T.sensCal) { addLog('Stufe weiter nur in der Sensor-Kalibrierung'); break; }
+        T.sensCalLast = now;
+        if (modeBusy(i)) { addLog('Stufe weiter: bitte warten (Puls/Pause laeuft)'); break; }
+        T.modeStart[i] = now; addLog('Sensor ' + (i + 1) + ': Stufe weiter'); break;
+      }
+      default: return false;
+    }
+    return true;
+  }
+
+  function api(method, path, form) {
+    const json = (o, s) => [s || 200, 'application/json', JSON.stringify(o)];
+    const text = (t, s) => [s || 200, 'text/plain', t];
+    if (method === 'GET') {
+      if (path === '/api/state') return json(state());
+      if (path === '/api/log') return json(log);
+      if (path === '/api/trend') return json({ intervalS: trendStep() / 1000, ma: trend });
+      if (path === '/api/hist') return json(hist());
+      if (path === '/api/config') return json(config());
+      if (path === '/api/scan') return json([{ ssid: 'Demo-WLAN', rssi: -58 }, { ssid: 'Gast', rssi: -70 }, { ssid: 'Nachbar', rssi: -81 }]);
+      return text('Nicht gefunden', 404);
+    }
+    if (path === '/api/cmd') {
+      const c = form.get('c') || '';
+      if (c === 'ntfy_test') {
+        if (!P.ntfyOn) return text('ntfy ist ausgeschaltet', 400);
+        ntfy(3, 'test_tube', 'Testnachricht vom Aquarium ATO');
+        return text('Demo: Testnachricht wird nicht wirklich gesendet (siehe ntfy in der Demo-Leiste)');
+      }
+      return command(c) ? text('ok') : text('unbekannter Befehl', 400);
+    }
+    if (path === '/api/params') {
+      P.maxPumpS = argClamp(form, 'maxPumpS', P.maxPumpS, 5, 900);
+      P.hysteresisS = argClamp(form, 'hysteresisS', P.hysteresisS, 1, 600);
+      P.cooldownS = argClamp(form, 'cooldownS', P.cooldownS, 0, 86400);
+      P.maxDailyPumpS = argClamp(form, 'maxDailyPumpS', P.maxDailyPumpS, 0, 86400);
+      P.invert = form.get('invert') === '1';
+      P.swapLed = form.get('swapLed') === '1';
+      addLog('Einstellungen geaendert'); return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/pump') {
+      P.dutyPct = argClamp(form, 'dutyPct', P.dutyPct, DUTY_MIN, 100);
+      if (form.has('vin')) P.vinDeciV = clamp(Math.round(parseFloat(form.get('vin')) * 10) || 0, 30, 150);
+      addLog('Einstellungen geaendert'); return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/limits') {
+      CAL.dryLimitMa = clamp(toInt(form.get('dryLimitMa')), 0, 3000);
+      CAL.blockLimitMa = clamp(toInt(form.get('blockLimitMa')), 0, 3000);
+      if (!CAL.calDutyWet) CAL.calDutyWet = P.dutyPct;
+      addLog('Grenzen: trocken ' + CAL.dryLimitMa + ' mA, Blockade ' + CAL.blockLimitMa + ' mA');
+      return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/ntfy') {
+      const on = form.get('ntfyOn') === '1';
+      if (form.has('ntfyTopic')) {
+        const t = (form.get('ntfyTopic') || '').trim();
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(t)) return text('Thema ungueltig (1-64 Zeichen: A-Z a-z 0-9 - _)', 400);
+        P.ntfyTopic = t;
+      }
+      P.ntfyOn = on; addLog('Einstellungen geaendert'); return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/network') {
+      if (form.get('host')) NET.host = form.get('host');
+      if (form.has('ssid')) NET.ssid = form.get('ssid');
+      if (form.get('webPass')) NET.webPassSet = true;
+      if (form.get('webPassClear') === '1') NET.webPassSet = false;
+      addLog('Netzwerk geaendert (Demo: kein Neustart)');
+      return text('Gespeichert - Neustart. Neue Adresse: http://' + NET.host + '.local (Demo: kein Neustart)');
+    }
+    if (path === '/update') return text('Demo: Firmware-Update nicht moeglich', 400);
+    return text('Nicht gefunden', 404);
+  }
+
+  // ---------- fetch ersetzen ----------
+  const realFetch = window.fetch ? window.fetch.bind(window) : null;
+  window.fetch = function (input, init) {
+    const url = new URL(typeof input === 'string' ? input : input.url, 'http://demo.local/');
+    if (!url.pathname.startsWith('/api/') && url.pathname !== '/update') {
+      return realFetch ? realFetch(input, init) : Promise.reject(new Error('kein Netz'));
+    }
+    const method = ((init && init.method) || 'GET').toUpperCase();
+    let form = new URLSearchParams(url.search);
+    const body = init && init.body;
+    if (body instanceof URLSearchParams) form = body;
+    else if (typeof FormData !== 'undefined' && body instanceof FormData) form = new URLSearchParams([...body].filter(e => typeof e[1] === 'string'));
+    else if (typeof body === 'string') form = new URLSearchParams(body);
+    const r = api(method, url.pathname, form);
+    if (method === 'POST') tick();
+    return new Promise(res => setTimeout(() => res(new Response(r[2], { status: r[0], headers: { 'Content-Type': r[1] } })), 40));
+  };
+
+  // ---------- Rückfragen und Meldungen als Hinweis in der Seite ----------
+  // (in eingebetteten Seiten sind confirm/alert oft gesperrt)
+  function toast(m) {
+    let t = document.getElementById('demoToast');
+    if (!t) {
+      t = document.createElement('div'); t.id = 'demoToast';
+      t.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);max-width:92vw;background:#2a2140;color:#e6edf3;border:1px solid #6e56cf;border-radius:8px;padding:10px 14px;font:14px system-ui,sans-serif;z-index:9;box-shadow:0 4px 18px #0008';
+      document.body.appendChild(t);
+    }
+    t.textContent = m; t.style.display = 'block';
+    clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, 4000);
+  }
+  window.confirm = (m) => { toast('Demo – Rückfrage automatisch bestätigt: ' + m); return true; };
+  window.alert = (m) => toast(m);
+
+  // ---------- Szenarien (nur in der Demo, nicht Teil der Firmware) ----------
+  const SCEN = {
+    normal: { t: 'Normaler Tag', speed: 720,
+      d: 'Ein Tag im Zeitraffer (24 h in etwa 2 min). Tagsüber, wenn das Licht von 10 bis 22 Uhr brennt, verdunstet mehr Wasser und die Automatik füllt öfter nach. Achte auf Pegel, Stromkurve und den Verlauf 24 h.' },
+    empty: { t: 'Vorrat läuft leer', speed: 10,
+      d: 'Im Vorratsbehälter ist kaum noch Wasser. Beim nächsten Nachfüllen saugt die Pumpe Luft: Der Strom fällt unter die Trockenlauf-Grenze, nach 1 s schaltet die Pumpe ab – Alarm und ntfy-Meldung. Danach „Fehler beheben“ (Vorrat auffüllen) und den Alarm quittieren.' },
+    clog: { t: 'Pumpe verstopft', speed: 720,
+      d: 'Die Pumpe setzt sich langsam zu: Bei jedem Lauf steigt der Strom und die Förderung sinkt, das Nachfüllen dauert länger. Steigt der Strom über die Blockade-Grenze (1,6 × Strom mit Wasser), schaltet die Pumpe ab.' },
+    hose: { t: 'Schlauch abgerutscht', speed: 10,
+      d: 'Der Schlauch ist aus dem Becken gerutscht: Die Pumpe läuft normal, der Strom ist unauffällig – aber der Pegel steigt nicht. Nach 54 s kommt der Hinweis „ungewöhnlich lang“, nach 90 s schaltet die Pumpe mit Alarm ab. In Wirklichkeit läuft das Wasser daneben.' },
+    cable: { t: 'Pumpenkabel ab', speed: 10,
+      d: 'Der Stecker der Pumpe ist abgezogen: Beim Start fließt kein Strom. Nach Anlauf und Ausblendzeit (1,5 s) und weiteren 1 s meldet die Firmware „Unterbrechung“.' }
+  };
+  function repair() {
+    SIM.unplugged = false; SIM.hoseOff = false; SIM.clog = 0; SIM.clogGrow = 0;
+    if (SIM.resMl < 6000) SIM.resMl = RES_CAP_ML;
+  }
+  function triggerRefill() {   // Pegel knapp unter Sensor 1, Pause schon vorbei: Automatik startet nach der Wartezeit
+    SIM.level = Math.min(SIM.level, -0.05); T.lowTimer = false; T.lastStopMs = Math.min(T.lastStopMs, now - P.cooldownS * 1000);
+  }
+  function setSpeed(v) { SIM.speed = v; trend.length = 0; trendLast = now; trendMax = 0; renderPanel(); }
+  function scenario(id) {
+    repair(); SIM.scen = id;
+    if (id === 'empty') { SIM.resMl = 40; triggerRefill(); }
+    if (id === 'clog') { SIM.clog = 0.25; SIM.clogGrow = 0.18; triggerRefill(); }
+    if (id === 'hose') { SIM.hoseOff = true; triggerRefill(); }
+    if (id === 'cable') { SIM.unplugged = true; triggerRefill(); }
+    addLog('Demo: Szenario ' + SCEN[id].t.replace(/ä/g, 'ae').replace(/ü/g, 'ue'));
+    setSpeed(SCEN[id].speed);
+  }
+
+  let panel = null;
+  function renderPanel() {
+    if (!panel) return;
+    panel.querySelectorAll('[data-sc]').forEach(b => b.classList.toggle('on', b.dataset.sc === SIM.scen));
+    panel.querySelectorAll('[data-sp]').forEach(b => b.classList.toggle('on', +b.dataset.sp === SIM.speed));
+    const d = new Date(epochNow()), wd = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+    panel.querySelector('#dmClock').textContent = wd[d.getDay()] + ' ' + pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '. ' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + (d.getHours() >= 10 && d.getHours() < 22 ? ' · Licht an' : ' · Nacht');
+    panel.querySelector('#dmDesc').textContent = SCEN[SIM.scen].d;
+    const html = ntfyList.slice(0, 4).map(x => '<div class="dmN"><span>' + x.time.slice(7) + ' · P' + x.prio + '</span>' +
+      x.body.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</div>').join('') || '<div class="dmN"><span>noch keine</span>Meldungen erscheinen hier</div>';
+    const l = panel.querySelector('#dmNtfy');
+    if (l._html !== html) { l.innerHTML = html; l._html = html; }
+  }
+  function buildPanel() {
+    panel = document.createElement('div');
+    panel.id = 'demoPanel'; panel.className = 'card';
+    panel.innerHTML =
+      '<div class="dmHead"><b>Demo</b><span class="lbl">simulierte Anlage – nichts wird gesendet oder gespeichert</span>' +
+      '<span class="dmClock" id="dmClock"></span></div>' +
+      '<div class="dmRow">' + Object.keys(SCEN).map(k => '<button class="b" data-sc="' + k + '">' + SCEN[k].t + '</button>').join('') +
+      '<button class="b p" id="dmFix">Fehler beheben</button></div>' +
+      '<p id="dmDesc" class="dmDesc"></p>' +
+      '<div class="dmRow"><span class="lbl">Zeitraffer</span><span class="seg">' +
+      [1, 10, 60, 720].map(v => '<button data-sp="' + v + '">' + v + '×</button>').join('') + '</span></div>' +
+      '<div class="lbl" style="margin-top:10px">ntfy-Meldungen aufs Handy (simuliert)</div><div id="dmNtfy"></div>';
+    const st = document.createElement('style');
+    st.textContent = '#demoPanel{margin-bottom:12px;border-color:#7c6cf0;background:linear-gradient(135deg,#1b1f45,#13324a)}' +
+      '.dmHead{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.dmHead b{color:#b9aefc;font-size:16px}.dmClock{margin-left:auto;font-weight:600}' +
+      '.dmRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}.dmRow button.on{background:#7c6cf0;border-color:#7c6cf0}' +
+      '.dmDesc{margin:10px 0 0;max-width:80ch;color:#d9e6ee}' +
+      '#dmNtfy{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:6px}' +
+      '.dmN{background:#0b1d2a;border:1px solid #2c3f63;border-radius:10px;padding:8px 10px;font-size:13px}.dmN span{display:block;color:#b9aefc;font-size:12px}';
+    document.head.appendChild(st);
+    const main = document.querySelector('main');
+    main.insertBefore(panel, main.firstChild);
+    panel.querySelectorAll('[data-sc]').forEach(b => b.onclick = () => scenario(b.dataset.sc));
+    panel.querySelectorAll('[data-sp]').forEach(b => b.onclick = () => setSpeed(+b.dataset.sp));
+    panel.querySelector('#dmFix').onclick = () => { repair(); addLog('Demo: Fehler behoben'); renderPanel(); };
+    renderPanel();
+  }
+
+  // ---------- Vorgeschichte: 7 Tage Verlauf und ein belebtes Protokoll ----------
+  (function prehistory() {
+    const t0 = realStart, startH = Math.floor(t0 / 3600000) - 7 * 24;
+    let carry = 0;
+    for (let h = startH; h < Math.floor(t0 / 3600000); h++) {
+      const hr = new Date(h * 3600000).getHours();
+      carry += (hr >= 10 && hr < 22 ? EVAP_DAY_MM_H : EVAP_NIGHT_MM_H) * (0.85 + Math.random() * 0.3);
+      while (carry >= 0.3) { carry -= 0.3; histAdd(9000 + Math.random() * 3000, h * 3600000 + Math.random() * 3600000); }
+    }
+    let n = 0, ms = 0;
+    for (let h = Math.floor(t0 / 3600000) - 23; h <= Math.floor(t0 / 3600000); h++) if (hours[h]) { n += hours[h].n; ms += hours[h].s * 1000; }
+    T.refillsToday = n; T.pumpTodayMs = ms; T.ntfyToday = n;
+  })();
+  addLog('Start v' + FW + ' (Einschalten)', -bootUptimeS * 1000 + 2000);
+  addLog('WLAN verbunden: 192.168.1.50', -bootUptimeS * 1000 + 6000);
+  for (let k = 3; k >= 1; k--) {
+    const t0 = -k * 3600000;
+    addLog('Sensor 1 trocken', t0);
+    addLog('Pumpe AN: Automatisch nachfuellen', t0 + 5000);
+    addLog('Sensor 1 nass', t0 + 15000);
+    addLog('Pumpe AUS: Nachgefuellt (Sensor nass)', t0 + 15200);
+    addLog('Lauf 10 s, Mittel ' + (648 + k) + ' mA, max 66' + k + ' mA', t0 + 15200);
+  }
+  T.lastStopMs = -3600000 + 15200;
+
+  setInterval(tick, 100);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', buildPanel);
+  else buildPanel();
+  window.__atoDemo = { step, api, SIM, T, CAL, P, log, ntfyList, scenario, trend };
+})();
+
+</script>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aquarium ATO – Demo</title>
+<meta name="claude:search" content="Demo der Weboberfläche einer automatischen Aquarium-Nachfüllung (ATO) mit simulierten Daten. Status von Pumpe, Pumpenstrom und zwei Füllstandssensoren, Bedienung, Protokoll, Kalibrierung und Einstellungen in dunklen Kacheln. Eine Demo-Leiste löst Trockenlauf, Blockade, Unterbrechung und Überlauf aus und hat einen Zeitraffer.">
+<style>
+:root{--bg:#071a22;--bg2:#0b2530;--card:#0f2f3c;--line:#1d4a5a;--txt:#e8f4f6;--mut:#8fb3bd;--aqua:#3fd0e0;--deep:#1689a8;--ok:#4cd08a;--warn:#f2b84b;--bad:#ff6b5b;--sand:#e7d3a0}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 18px;background:linear-gradient(90deg,#0b2a36,#0a3a4a);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:12px}h1{font-size:19px;margin:0;letter-spacing:.2px}
+.led{width:18px;height:18px;border-radius:50%;background:#333;box-shadow:0 0 0 3px #0006 inset}
+.led.g{background:var(--ok);box-shadow:0 0 12px var(--ok)}.led.o{background:var(--warn);box-shadow:0 0 12px var(--warn)}.led.r{background:var(--bad);box-shadow:0 0 14px var(--bad)}
+.led.blink{animation:bl 1s steps(1) infinite}.led.fast{animation:bl .3s steps(1) infinite}.led.pause{animation:ps 2s steps(1) infinite}
+@keyframes bl{50%{opacity:.15}}@keyframes ps{90%{opacity:.15}}
+.ledtxt{font-size:13px;color:var(--mut)}
+nav{display:flex;gap:2px;flex-wrap:wrap}nav button{background:none;border:0;color:var(--mut);font-size:15px;padding:8px 12px;border-radius:8px;cursor:pointer}
+nav button.on{color:var(--txt);background:#ffffff14}
+main{max-width:1180px;margin:auto;padding:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.lbl{color:var(--mut);font-size:13px}.val{font-size:24px;font-weight:650;margin-top:4px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.blue{color:var(--aqua)}
+.alarm{background:#3b1714;border-color:var(--bad);display:none;margin-bottom:12px}.hint{background:#3a2c0e;border-color:var(--warn);display:none;margin-bottom:12px}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+button.b{border:1px solid var(--line);background:#14404f;color:var(--txt);padding:10px 14px;border-radius:9px;font-size:15px;cursor:pointer;min-height:42px}
+button.b:hover{border-color:var(--aqua)}button.p{background:var(--deep);border-color:var(--deep)}button.r{background:#6a231d;border-color:var(--bad)}
+button.b:disabled{opacity:.45;cursor:default}
+.bar{height:6px;background:#ffffff14;border-radius:3px;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--aqua);width:0;transition:width .8s}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:6px 4px;border-bottom:1px solid var(--line)}td:first-child{color:var(--mut);white-space:nowrap;width:1%}
+form label{display:block;margin:10px 0 4px;color:var(--mut);font-size:13px}
+input,select{width:100%;padding:9px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:16px}
+input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
+.sec{display:none}.sec.on{display:block}h2{font-size:16px;margin:0 0 8px}.msg{margin-top:8px;color:var(--mut);font-size:14px}.mt{margin-top:12px}
+.hero{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:12px}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+.scene{padding:6px;display:flex;align-items:center;background:radial-gradient(120% 90% at 70% 10%,#0f3d4d,#08222c)}
+.scene svg{width:100%;height:auto;display:block}
+@media(max-width:600px){.scene text{font-size:19px}.scene .sub{display:none}}
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.flow{stroke-dasharray:6 10;animation:fl .7s linear infinite}@keyframes fl{to{stroke-dashoffset:-16}}
+.fish{animation:sw 14s ease-in-out infinite alternate}.fish2{animation:sw2 11s ease-in-out infinite alternate}
+@keyframes sw{to{transform:translateX(120px)}}@keyframes sw2{to{transform:translateX(-110px)}}
+#wl{transition:transform 1.2s ease}
+.chart svg{width:100%;height:auto;display:block}.leg{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-top:6px}
+.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px}
+.bars{display:flex;align-items:flex-end;gap:3px;height:120px;margin-top:10px}.bars div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%}
+.bars b{display:block;background:linear-gradient(var(--aqua),var(--deep));border-radius:3px 3px 0 0;min-height:1px}
+.axis{display:flex;gap:3px;font-size:11px;color:var(--mut);margin-top:4px}.axis span{flex:1;text-align:center;white-space:nowrap;overflow:hidden}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg button{background:none;border:0;color:var(--mut);padding:6px 12px;cursor:pointer;font-size:14px}.seg button.on{background:var(--deep);color:#fff}
+.head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+</style></head><body>
+<header><div class="brand"><div class="led" id="led" title="Status-LED am Ger&auml;t"></div><div><h1>Aquarium ATO</h1><div class="ledtxt" id="ledTxt"></div></div></div>
+<nav><button data-s="st" class="on">Status</button><button data-s="lg">Protokoll</button><button data-s="ca">Kalibrierung</button><button data-s="cf">Einstellungen</button></nav></header>
+<main>
+<section id="st" class="sec on">
+ <div class="card alarm" id="alarmBox"><b class="bad">ALARM</b> &ndash; <span id="alarmMsg"></span>
+  <div class="btns"><button class="b r" onclick="cmd('reset')">Alarm quittieren</button></div></div>
+ <div class="card hint" id="scBox"><b class="warn">Sensor-Kalibrierung offen</b> &ndash; Automatik gesperrt. <a href="#" onclick="show('ca');return false" class="blue">zur Kalibrierung</a></div>
+ <div class="hero">
+  <div class="card scene"><svg viewBox="0 0 700 300" role="img" aria-label="Schema: Vorratsbeh&auml;lter, Pumpe, Schlauch und Aquarium mit Sensoren">
+   <defs><clipPath id="tank"><rect x="300" y="60" width="270" height="215" rx="4"/></clipPath><clipPath id="res"><rect x="32" y="102" width="136" height="166" rx="10"/></clipPath>
+   <linearGradient id="wg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3fd0e0" stop-opacity=".75"/><stop offset="1" stop-color="#0b5d78" stop-opacity=".95"/></linearGradient></defs>
+   <text x="40" y="92" fill="#8fb3bd" font-size="13">Vorrat</text>
+   <rect x="30" y="100" width="140" height="170" rx="12" fill="#0a2833" stroke="#4d7f8d" stroke-width="2"/>
+   <g clip-path="url(#res)"><rect id="resW" x="30" y="150" width="140" height="130" fill="url(#wg)"/></g>
+   <text id="resTxt" x="100" y="196" fill="#e8f4f6" font-size="13" text-anchor="middle"></text>
+   <rect id="pumpBody" x="74" y="236" width="52" height="26" rx="6" fill="#1d4a5a" stroke="#8fb3bd"/>
+   <text x="100" y="254" fill="#e8f4f6" font-size="11" text-anchor="middle">Pumpe</text>
+   <path d="M126 249 H152 V48 H330 V112" fill="none" stroke="#2c5a68" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+   <path id="flow" d="M126 249 H152 V48 H330 V112" fill="none" stroke="#3fd0e0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0"/>
+   <g clip-path="url(#tank)">
+    <g id="wl" style="transform:translateY(120px)"><rect x="300" y="0" width="270" height="260" fill="url(#wg)"/>
+     <path d="M300 0 Q330 -4 360 0 T420 0 T480 0 T540 0 T600 0" fill="none" stroke="#bff3f8" stroke-opacity=".6" stroke-width="2"/></g>
+    <rect x="300" y="252" width="270" height="25" fill="#e7d3a0"/><path d="M300 254 Q360 246 420 254 T570 252 V277 H300Z" fill="#d6bd82"/>
+    <path d="M350 252 C340 220 362 205 350 170 M356 252 C370 225 352 210 366 185" stroke="#3aa86b" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M520 252 C510 230 530 215 518 190 M528 252 C540 232 524 220 536 200" stroke="#2f8f5a" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <g class="fish"><path d="M400 200 q18 -12 34 0 q-16 12 -34 0z M434 200 l12 -8 v16z" fill="#ff9f43"/><circle cx="406" cy="198" r="1.8" fill="#222"/></g>
+    <g class="fish2"><path d="M480 165 q-14 -9 -26 0 q12 9 26 0z M454 165 l-9 -6 v12z" fill="#ffd166"/><circle cx="476" cy="163" r="1.5" fill="#222"/></g>
+   </g>
+   <rect x="300" y="60" width="270" height="215" rx="4" fill="none" stroke="#9fd4df" stroke-width="3"/>
+   <line x1="300" y1="60" x2="570" y2="60" stroke="#9fd4df" stroke-width="3"/>
+   <g font-size="12" fill="#e8f4f6">
+    <rect id="s2Box" x="562" y="92" width="16" height="16" rx="3"/><line x1="578" y1="100" x2="592" y2="100" stroke="#8fb3bd"/><text x="596" y="98">Sensor 2</text><text class="sub" x="596" y="112" fill="#8fb3bd" font-size="11">Sicherheit</text>
+    <rect id="s1Box" x="562" y="122" width="16" height="16" rx="3"/><line x1="578" y1="130" x2="592" y2="130" stroke="#8fb3bd"/><text x="596" y="132">Sensor 1</text><text class="sub" x="596" y="146" fill="#8fb3bd" font-size="11">Sollpegel</text>
+   </g>
+   <text id="pumpTxt" x="215" y="40" fill="#8fb3bd" font-size="12" text-anchor="middle"></text>
+   <text id="lvlTxt" x="435" y="292" fill="#8fb3bd" font-size="12" text-anchor="middle"></text>
+  </svg></div>
+  <div class="tiles">
+   <div class="card"><div class="lbl">Pumpe</div><div class="val" id="pump">&ndash;</div><div class="bar"><i id="pumpBar"></i></div><div class="lbl" id="pumpInfo" style="margin-top:6px"></div></div>
+   <div class="card"><div class="lbl">Pumpenstrom</div><div class="val" id="cur">&ndash;</div><div class="lbl" id="curInfo"></div></div>
+   <div class="card"><div class="lbl">Modus</div><div class="val" id="mode">&ndash;</div></div>
+   <div class="card"><div class="lbl">Sensoren</div><div id="s1" class="mt"></div><div id="s2"></div></div>
+   <div class="card"><div class="lbl">Letztes Nachf&uuml;llen</div><div class="val" id="last">&ndash;</div><div class="lbl" id="lastDur"></div></div>
+   <div class="card"><div class="lbl">Letzte 24 h</div><div class="val" id="today">&ndash;</div><div class="bar"><i id="dayBar"></i></div><div class="lbl" id="todayInfo" style="margin-top:6px"></div></div>
+  </div>
+ </div>
+ <div class="card mt"><div class="lbl">Bedienung</div><div class="btns">
+  <button class="b p" onclick="cmd('refill')">Jetzt nachf&uuml;llen</button>
+  <button class="b" onclick="cmd('pump_off')">Pumpe stopp</button>
+  <button class="b" onclick="if(confirm('Pumpe ohne Sensoren starten? Sie stoppt nach der max. Laufzeit, per Stopp oder bei einem Alarm (auch Sicherheitssensor).'))cmd('pump_on')">Pumpe manuell an</button>
+  <button class="b" id="modeBtn" onclick="cmd(S.auto?'manual':'auto')">Automatik</button></div></div>
+ <div class="hero mt">
+  <div class="card chart"><div class="head"><h2 id="trH">Pumpenstrom, letzte 5 min</h2><span class="lbl" id="trTxt"></span></div>
+   <svg id="trend" viewBox="0 0 600 180"></svg>
+   <div class="leg"><span><i style="background:var(--aqua)"></i>Strom</span><span><i style="background:var(--warn)"></i>Trockenlauf unter</span><span><i style="background:var(--bad)"></i>Blockade &uuml;ber</span></div></div>
+  <div class="card"><div class="head"><h2>Pumpzeit</h2><div class="seg"><button id="hH" class="on" onclick="hv='h';drawHist()">24 h</button><button id="hD" onclick="hv='d';drawHist()">7 Tage</button></div></div>
+   <div class="bars" id="bars"></div><div class="axis" id="axis"></div><div class="msg" id="histTxt"></div></div>
+ </div>
+ <div class="card mt"><table>
+  <tr><td>WLAN</td><td id="wifi"></td></tr>
+  <tr><td>ntfy</td><td id="ntfy"></td></tr>
+  <tr><td>Laufzeit</td><td id="up"></td></tr><tr><td>Firmware</td><td id="ver"></td></tr></table></div>
+</section>
+<section id="lg" class="sec"><div class="card"><table id="log"></table></div></section>
+<section id="ca" class="sec">
+ <div class="card"><h2>Pumpenstrom</h2>
+  <table><tr><td>Strom jetzt</td><td id="cCur"></td></tr>
+  <tr><td>Nullpunkt U&#8320;</td><td id="cU0"></td></tr>
+  <tr><td>Mit Wasser</td><td id="cWet"></td></tr>
+  <tr><td>Trocken</td><td id="cDry"></td></tr>
+  <tr><td>Trockenlauf unter</td><td id="cDl"></td></tr>
+  <tr><td>Blockade &uuml;ber</td><td id="cBl"></td></tr></table>
+  <div class="msg" id="calMsg"></div><div class="msg warn" id="calWarn"></div>
+  <div class="btns">
+   <button class="b" id="bZero" onclick="if(confirm('Nullabgleich: Pumpe muss aus sein. Starten?'))cmd('cal_zero')">1. Nullabgleich</button>
+   <button class="b" id="bWet" onclick="if(confirm('Messung mit Wasser: Pumpe im Wasser, sie l&auml;uft 5 s und f&ouml;rdert dabei. Starten?'))cmd('cal_wet')">2. Messung mit Wasser</button>
+   <button class="b" id="bDry" onclick="if(confirm('Messung trocken: Pumpe aus dem Wasser nehmen, sie l&auml;uft 5 s leer. Starten?'))cmd('cal_dry')">3. Messung trocken</button></div>
+  <div class="msg">Die Messungen gelten f&uuml;r den eingestellten Tastgrad. Trockenlauf-Schwelle = Mitte zwischen beiden Werten, Blockade = 1,6 &times; Strom mit Wasser.</div></div>
+ <div class="card mt"><h2>Empfindlichkeit der Sensoren</h2>
+  <div class="msg">W&auml;hrend der Sensor-Kalibrierung ist die Automatik gesperrt (Pumpe aus). Ende mit &bdquo;Fertig&ldquo;, Taster oder nach 10 min ohne Bedienung. Jeder Druck auf &bdquo;Stufe weiter&ldquo; schaltet den Sensor eine von 4 Stufen weiter; die aktuelle Stufe kann nicht ausgelesen werden.</div>
+  <div class="btns"><button class="b p" id="bSc" onclick="cmd(S.sensCal?'senscal_end':'senscal_start')">Start</button></div>
+  <div id="scArea" style="display:none">
+   <div class="grid mt">
+    <div class="card"><div class="lbl">Sensor 1 (Sollpegel)</div><div class="val" id="cs1"></div><div class="btns"><button class="b" id="bM1" onclick="cmd('mode1')">Stufe weiter</button></div></div>
+    <div class="card"><div class="lbl">Sensor 2 (Sicherheit)</div><div class="val" id="cs2"></div><div class="btns"><button class="b" id="bM2" onclick="cmd('mode2')">Stufe weiter</button></div></div>
+   </div>
+   <div class="msg warn">Sensor 2 ist der Sicherheitssensor: nicht unempfindlicher einstellen als n&ouml;tig.</div>
+   <div class="msg" id="scLeft"></div></div></div>
+</section>
+<section id="cf" class="sec">
+ <div class="card"><h2>Nachf&uuml;llung</h2>
+ <form id="fp">
+  <label>Max. Laufzeit je Vorgang (s)</label><input name="maxPumpS" type="number" min="5" max="900">
+  <label>Wartezeit &bdquo;beide Sensoren trocken&ldquo; vor Start (s)</label><input name="hysteresisS" type="number" min="1" max="600">
+  <label>Mindestpause zwischen zwei Vorg&auml;ngen (s)</label><input name="cooldownS" type="number" min="0">
+  <label>Max. Pumpzeit je 24 h (s, 0 = aus)</label><input name="maxDailyPumpS" type="number" min="0">
+  <label class="row"><input name="invert" type="checkbox" value="1"> Sensoren invertiert (HIGH = nass)</label>
+  <label class="row"><input name="swapLed" type="checkbox" value="1"> LED-Farben rot/gr&uuml;n tauschen</label>
+  <div class="btns"><button class="b p">Speichern</button></div><div class="msg" id="fpMsg"></div></form></div>
+ <div class="card mt"><h2>Pumpe</h2>
+ <form id="fpu">
+  <label>Tastgrad PWM (30&ndash;100 %)</label><input name="dutyPct" type="number" min="30" max="100" oninput="effV()">
+  <label>VIN (V) &ndash; Netzteil minus ca. 1 V, bei USB ca. 4,5 V</label><input name="vin" type="number" min="3" max="15" step="0.1" oninput="effV()">
+  <div class="msg" id="effV"></div>
+  <div class="btns"><button class="b p">Speichern</button></div><div class="msg" id="fpuMsg"></div></form></div>
+ <div class="card mt"><h2>Grenzwerte Pumpenstrom</h2>
+ <form id="fl">
+  <div class="msg">Werden durch die Kalibrierung gesetzt; gelten beim Tastgrad der Messung mit Wasser und werden linear umgerechnet. 0 = aus.</div>
+  <label>Trockenlauf unter (mA)</label><input name="dryLimitMa" type="number" min="0" max="3000">
+  <label>Blockade &uuml;ber (mA)</label><input name="blockLimitMa" type="number" min="0" max="3000">
+  <div class="btns"><button class="b p">Speichern</button></div><div class="msg" id="flMsg"></div></form></div>
+ <div class="card mt"><h2>Benachrichtigung (ntfy)</h2>
+ <form id="fy">
+  <label class="row"><input name="ntfyOn" type="checkbox" value="1"> Meldungen per ntfy senden</label>
+  <label>Thema (https://ntfy.sh/THEMA) &ndash; wirkt wie ein Passwort</label><input name="ntfyTopic" maxlength="64">
+  <div class="btns"><button class="b p">Speichern</button><button type="button" class="b" onclick="cmdMsg('ntfy_test','fyMsg')">Testnachricht</button></div><div class="msg" id="fyMsg"></div></form></div>
+ <div class="card mt"><h2>Netzwerk</h2>
+ <form id="fn">
+  <label>Ger&auml;tename (http://NAME.local)</label><input name="host">
+  <label>WLAN</label><div class="row"><input name="ssid" list="nets"><button type="button" class="b" onclick="scan()">Suchen</button></div><datalist id="nets"></datalist>
+  <label>WLAN-Passwort (leer = unver&auml;ndert)</label><input name="pass" type="password">
+  <label>Web-Passwort f&uuml;r Benutzer &bdquo;admin&ldquo; (leer = unver&auml;ndert)</label><input name="webPass" type="password">
+  <label class="row"><input name="webPassClear" type="checkbox" value="1"> Web-Passwort entfernen</label>
+  <div class="btns"><button class="b p">Speichern &amp; Neustart</button></div><div class="msg" id="fnMsg"></div></form></div>
+ <div class="card mt"><h2>Firmware-Update</h2>
+  <form id="fu"><input type="file" name="fw" accept=".bin"><div class="btns"><button class="b">Hochladen</button></div><div class="msg" id="fuMsg"></div></form></div>
+</section>
+</main>
+<script>
+{
+let S={},TR=[],TI=1,HI=null,hv='h';const $=i=>document.getElementById(i);
+const dur=s=>s<60?s+' s':s<3600?Math.floor(s/60)+' min '+(s%60)+' s':s<86400?Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min':Math.floor(s/86400)+' d '+Math.floor(s%86400/3600)+' h';
+const amp=ma=>(ma/1000).toFixed(2).replace('.',',')+' A';
+const volt=mv=>(mv/1000).toFixed(2).replace('.',',')+' V';
+const esc=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+function sens(el,n,wet,mv){el.innerHTML=(n?'<span class="lbl">'+n+'</span> ':'')+(wet?'<span class="blue">&#9679; nass</span>':'<span class="warn">&#9675; trocken</span>')+' <span class="lbl">'+volt(mv)+'</span>'}
+async function poll(){try{const r=await fetch('/api/state');S=await r.json();render()}catch(e){$('wifi').textContent='keine Verbindung zum ATO';$('led').className='led'}}
+function led(){let c='g',m='',t='bereit';
+ if(S.alarm){c='r';m='blink';t='Alarm'}else if(S.ota){c='o';m='fast';t='Update'}else if(S.ap){c='o';m='blink';t='Setup-Zugangspunkt'}
+ else if(S.pump){c='g';m='fast';t='Pumpe läuft'}else if(!S.auto||S.sensCal){c='o';t=S.sensCal?'Sensor-Kalibrierung':'Automatik aus'}else if(!S.wifi){m='pause';t='bereit, kein WLAN'}
+ $('led').className='led '+c+' '+m;$('ledTxt').textContent='LED: '+t}
+function scene(){
+ let y=S.s2?97:S.s1?124:137;if(typeof S.levelMm=='number')y=Math.max(70,Math.min(200,130-S.levelMm*20));
+ $('wl').style.transform='translateY('+y+'px)';
+ $('s1Box').setAttribute('fill',S.s1?'#3fd0e0':'#f2b84b');$('s2Box').setAttribute('fill',S.s2?'#ff6b5b':'#4d7f8d');
+ $('flow').setAttribute('opacity',S.pump?'1':'0');$('flow').classList.toggle('flow',!!S.pump);
+ $('pumpBody').setAttribute('fill',S.pump?'#1689a8':'#1d4a5a');
+ $('pumpTxt').textContent=S.pump?'Pumpe '+S.dutyNow+' %, '+amp(S.currentMa):'';
+ if(typeof S.resPct=='number'){$('resW').setAttribute('y',268-1.66*S.resPct);$('resW').setAttribute('opacity','1');$('resTxt').textContent=S.resPct+' %'}
+ else{$('resW').setAttribute('y',150);$('resW').setAttribute('opacity','.35');$('resTxt').textContent='nicht gemessen'}
+ $('lvlTxt').textContent=typeof S.levelMm=='number'?'Pegel '+(S.levelMm>=0?'+':'')+S.levelMm.toFixed(1).replace('.',',')+' mm zu Sensor 1':(S.s2?'Wasser bis Sensor 2':S.s1?'Wasser am Sollpegel':'Wasser unter Sollpegel')}
+function render(){
+ led();scene();
+ $('alarmBox').style.display=S.alarm?'block':'none';$('alarmMsg').textContent=S.alarmMsg;
+ $('scBox').style.display=S.sensCal?'block':'none';
+ $('pump').innerHTML=S.ota?'<span class="warn">Update</span>':S.pump?'<span class="blue">l&auml;uft</span>':'aus';
+ $('pumpBar').style.width=S.pump?Math.min(100,S.pumpRunS*100/S.maxPumpS)+'%':'0';
+ $('pumpInfo').textContent=S.pump?(S.pumpManual?'manuell, ':'')+S.pumpRunS+' / '+S.maxPumpS+' s, Tastgrad '+S.dutyNow+' %':'max. '+S.maxPumpS+' s, Tastgrad '+S.dutyPct+' %';
+ $('cur').textContent=amp(S.currentMa);
+ $('curInfo').textContent=S.lastMeanMa>=0?'letzter Lauf: Mittel '+amp(S.lastMeanMa)+', max '+amp(S.lastPeakMa):'';
+ $('mode').innerHTML=S.sensCal?'<span class="warn">gesperrt</span>':S.auto?'<span class="ok">Automatik</span>':'<span class="warn">Manuell</span>';
+ $('modeBtn').textContent=S.auto?'Automatik aus':'Automatik ein';
+ sens($('s1'),'S1',S.s1,S.s1Mv);sens($('s2'),'S2',S.s2,S.s2Mv);sens($('cs1'),'',S.s1,S.s1Mv);sens($('cs2'),'',S.s2,S.s2Mv);
+ $('last').textContent=S.lastRefillAgoS<0?'noch keins':'vor '+dur(S.lastRefillAgoS);
+ $('lastDur').textContent=S.lastRefillAgoS<0?'':'Dauer '+S.lastRefillS+' s';
+ $('today').textContent=S.refillsToday+' ×';
+ $('todayInfo').textContent='Pumpzeit '+S.pumpTodayS+' s'+(S.maxDailyPumpS?' von max. '+S.maxDailyPumpS+' s':'');
+ $('dayBar').style.width=S.maxDailyPumpS?Math.min(100,S.pumpTodayS*100/S.maxDailyPumpS)+'%':'0';
+ $('wifi').textContent=S.wifi?S.ssid+' ('+S.rssi+' dBm), '+S.ip:(S.ap?'Setup-AP '+S.apName+', '+S.ip:'nicht verbunden');
+ $('ntfy').textContent=S.ntfyOn?'an, '+S.ntfyToday+' Statusmeldungen (24 h, max. 50)':'aus';
+ $('up').textContent=dur(S.uptimeS);$('ver').textContent=S.version+' · '+Math.round(S.heap/1024)+' kB frei';
+ $('cCur').textContent=amp(S.currentMa)+(S.pump?' (Tastgrad '+S.dutyNow+' %)':'');
+ $('cU0').textContent=S.calU0Mv+' mV';
+ $('cWet').textContent=S.iWetMa>0?amp(S.iWetMa)+' bei '+S.calDutyWet+' %':'nicht gemessen';
+ $('cDry').textContent=S.iDryMa>0?amp(S.iDryMa)+' bei '+S.calDutyDry+' %':'nicht gemessen';
+ $('cDl').textContent=S.dryLimitMa>0?amp(S.dryLimitMa):'aus';
+ $('cBl').textContent=S.blockLimitMa>0?amp(S.blockLimitMa):'aus';
+ $('calMsg').textContent=S.calMsg;
+ $('calWarn').textContent=(S.calWarn?'Wasser und trocken liegen weniger als 20 % auseinander: Trockenlauferkennung unsicher. ':'')+
+  (S.calOtherDuty?'Kalibrierung bei anderem Tastgrad ('+S.calDutyWet+' %) – neu kalibrieren empfohlen.':'');
+ const busy=S.calStep>0||S.sensCal||S.alarm||S.ota;['bZero','bWet','bDry'].forEach(b=>$(b).disabled=busy);
+ $('bSc').textContent=S.sensCal?'Fertig':'Sensor-Kalibrierung starten';
+ $('scArea').style.display=S.sensCal?'block':'none';
+ $('bM1').disabled=S.modeBusy1;$('bM2').disabled=S.modeBusy2;
+ $('scLeft').textContent=S.sensCal?'Endet automatisch in '+dur(S.sensCalLeftS)+' ohne Bedienung.':'';
+}
+async function loadTrend(){try{const r=await fetch('/api/trend');if(!r.ok)return;const j=await r.json();TR=j.ma||[];TI=j.intervalS||1;drawTrend()}catch(e){}}
+function drawTrend(){
+ const sv=$('trend'),W=Math.max(280,sv.clientWidth||600),H=180,L=44,B=22,T=8,n=300,sc=d=>S.calDutyWet>0?d*(S.dutyPct||100)/S.calDutyWet:0;
+ const dl=sc(S.dryLimitMa||0),bl=sc(S.blockLimitMa||0);
+ const mx=Math.max(500,...TR,bl*1.15,(S.iWetMa||0)*1.3);const top=Math.ceil(mx/250)*250;
+ const X=i=>L+(W-L-6)*i/(n-1),Y=v=>T+(H-T-B)*(1-v/top);let g='';
+ for(let k=0;k<=4;k++){const v=top*k/4,y=Y(v);g+='<line x1="'+L+'" x2="'+W+'" y1="'+y+'" y2="'+y+'" stroke="#1d4a5a"/><text x="'+(L-6)+'" y="'+(y+4)+'" fill="#8fb3bd" font-size="11" text-anchor="end">'+(v/1000).toFixed(2).replace('.',',')+'</text>'}
+ const span=dur(TI*n).replace(/ 0 (s|min)$/,'');$('trH').textContent='Pumpenstrom, letzte '+span;
+ g+='<text x="'+L+'" y="'+(H-4)+'" fill="#8fb3bd" font-size="11">−'+span+'</text><text x="'+W+'" y="'+(H-4)+'" fill="#8fb3bd" font-size="11" text-anchor="end">jetzt</text>';
+ if(dl>0)g+='<line x1="'+L+'" x2="'+W+'" y1="'+Y(dl)+'" y2="'+Y(dl)+'" stroke="#f2b84b" stroke-dasharray="5 5"/>';
+ if(bl>0)g+='<line x1="'+L+'" x2="'+W+'" y1="'+Y(bl)+'" y2="'+Y(bl)+'" stroke="#ff6b5b" stroke-dasharray="5 5"/>';
+ if(TR.length>1){const o=n-TR.length;let d='';TR.forEach((v,i)=>{d+=(i?'L':'M')+X(o+i).toFixed(1)+' '+Y(v).toFixed(1)});
+  g+='<path d="'+d+'L'+X(n-1)+' '+Y(0)+'L'+X(o)+' '+Y(0)+'Z" fill="#3fd0e0" fill-opacity=".12"/><path d="'+d+'" fill="none" stroke="#3fd0e0" stroke-width="2"/>'}
+ sv.setAttribute('viewBox','0 0 '+W+' '+H);sv.innerHTML=g;const runs=TR.filter(v=>v>40).length;
+ $('trTxt').textContent=TI>1?'Zeitraffer: je Punkt '+TI+' s (Maximum)':TR.length?'Pumpe lief '+runs+' s':''}
+async function loadHist(){try{const r=await fetch('/api/hist');if(!r.ok)return;HI=await r.json();drawHist()}catch(e){}}
+function drawHist(){$('hH').classList.toggle('on',hv=='h');$('hD').classList.toggle('on',hv=='d');
+ if(!HI||!HI.clock){$('bars').innerHTML='';$('axis').innerHTML='';$('histTxt').textContent='Verlauf erscheint, sobald die Uhrzeit per WLAN gestellt ist.';return}
+ const a=hv=='h'?HI.hours:HI.days,mx=Math.max(1,...a.map(x=>x.s));
+ $('bars').innerHTML=a.map(x=>'<div title="'+(hv=='h'?x.h+' Uhr':esc(x.d))+': '+x.n+' ×, '+x.s+' s"><b style="height:'+(x.s*100/mx)+'%"></b></div>').join('');
+ $('axis').innerHTML=a.map((x,i)=>'<span>'+(hv=='h'?(i%4==3?x.h:''):esc(x.d.slice(0,2)))+'</span>').join('');
+ const tn=a.reduce((s,x)=>s+x.n,0),ts=a.reduce((s,x)=>s+x.s,0);
+ $('histTxt').textContent=(hv=='h'?'Letzte 24 h: ':'Letzte 7 Tage: ')+tn+' Nachfüllungen, Pumpzeit '+dur(ts)+(hv=='h'?' (je Balken eine Stunde)':' (je Balken ein Tag)')}
+async function cmd(c){const r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({c})});if(!r.ok)alert('Fehler: '+await r.text());setTimeout(poll,300)}
+async function cmdMsg(c,m){const r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({c})});$(m).textContent=await r.text()}
+async function loadLog(){const r=await fetch('/api/log');const l=await r.json();
+ $('log').innerHTML=l.map(e=>'<tr><td>'+(e.time||dur(e.up))+'</td><td>'+esc(e.text)+'</td></tr>').join('')||'<tr><td>leer</td></tr>'}
+function effV(){const f=$('fpu');const v=parseFloat(f.vin.value)*parseInt(f.dutyPct.value)/100;
+ $('effV').textContent=isNaN(v)?'':'Wirksame Pumpenspannung ca. '+v.toFixed(1).replace('.',',')+' V'}
+async function loadCfg(){const r=await fetch('/api/config');if(!r.ok)return;const c=await r.json();
+ const fp=$('fp'),fn=$('fn');['maxPumpS','hysteresisS','cooldownS','maxDailyPumpS'].forEach(k=>fp[k].value=c[k]);
+ fp.invert.checked=c.invert;fp.swapLed.checked=c.swapLed;
+ $('fpu').dutyPct.value=c.dutyPct;$('fpu').vin.value=c.vin;effV();
+ $('fl').dryLimitMa.value=c.dryLimitMa;$('fl').blockLimitMa.value=c.blockLimitMa;
+ $('fy').ntfyOn.checked=c.ntfyOn;$('fy').ntfyTopic.value=c.ntfyTopic;
+ ['host','ssid'].forEach(k=>fn[k].value=c[k])}
+async function scan(){$('fnMsg').textContent='Suche ...';const r=await fetch('/api/scan');const l=await r.json();
+ $('nets').innerHTML=l.map(n=>'<option value="'+n.ssid.replace(/"/g,'&quot;')+'">'+n.rssi+' dBm</option>').join('');$('fnMsg').textContent=l.length+' Netze gefunden'}
+function post(form,url,msg){form.onsubmit=async e=>{e.preventDefault();const d=new URLSearchParams(new FormData(form));
+ const r=await fetch(url,{method:'POST',body:d});$(msg).textContent=await r.text();poll()}}
+post($('fp'),'/api/params','fpMsg');post($('fpu'),'/api/pump','fpuMsg');post($('fl'),'/api/limits','flMsg');
+post($('fy'),'/api/ntfy','fyMsg');post($('fn'),'/api/network','fnMsg');
+$('fu').onsubmit=async e=>{e.preventDefault();const f=$('fu').fw.files[0];if(!f)return;$('fuMsg').textContent='Lade hoch ...';
+ const d=new FormData();d.append('fw',f);const r=await fetch('/update',{method:'POST',body:d});$('fuMsg').textContent=await r.text()};
+function show(s){document.querySelectorAll('nav button,.sec').forEach(x=>x.classList.remove('on'));
+ document.querySelector('nav button[data-s='+s+']').classList.add('on');$(s).classList.add('on');
+ if(s=='lg')loadLog();if(s=='cf')loadCfg()}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>show(b.dataset.s));
+window.cmd=cmd;window.cmdMsg=cmdMsg;window.show=show;window.scan=scan;window.effV=effV;window.drawHist=drawHist;
+Object.defineProperty(window,'S',{get:()=>S});Object.defineProperty(window,'hv',{get:()=>hv,set:v=>{hv=v}});
+const vis=()=>$('st').classList.contains('on');
+poll();loadTrend();loadHist();setInterval(poll,1000);
+setInterval(()=>{if(vis())loadTrend()},2000);setInterval(()=>{if(vis())loadHist()},30000);
+setInterval(()=>{if($('lg').classList.contains('on'))loadLog()},5000);
+addEventListener('resize',()=>drawTrend());
+}
+</script></body></html>
