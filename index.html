@@ -13,7 +13,7 @@
   'use strict';
 
   // ---------- Feste Werte wie in main.cpp ----------
-  const FW = '2.4.0 (Demo)';
+  const FW = '2.5.0 (Demo)';
   const DUTY_MIN = 30, RAMP_MS = 1000, BLANK_MS = RAMP_MS + 500;
   const OVER_MA = 2200, OVER_MS = 500, OPEN_MA = 50, OPEN_MIN_MA = 20, FAULT_MS = 1000;
   const BLOCK_FACTOR = 1.6, SAFETY_WET_MS = 5000, MODE_PULSE_MS = 1000, MODE_PAUSE_MS = 2000;
@@ -36,6 +36,9 @@
   const CAL = { u0Mv: 251, calDutyWet: 100, calDutyDry: 100, iWetMa: 650, iDryMa: 380,
                 dryLimitMa: 515, blockLimitMa: 1040 };
   // Zustand der simulierten Anlage (nicht Teil der Firmware)
+  // Füllstand-Schätzung wie Firmware 2.5.0 (eingerichtet: 10 l, 5,4 ml/s gemessen)
+  const RES = { capMl: 10000, flow: 5.4, lowPct: 15, learn: false, usedMl: 3600, lowSent: false,
+                flowCal: false, flowCalS: 30, flowCalDutyMs: 0, flowCalResultMs: 0, cupMl: 0, msg: '' };
   const SIM = { level: 0.2, resMl: 6400, clog: 0, clogGrow: 0, hoseOff: false, unplugged: false,
                 speed: 60, scen: 'normal' };
 
@@ -106,11 +109,37 @@
   const scale = (v, duty) => Math.trunc(v * duty / 100);
   const scaleCal = (lim, duty) => (lim <= 0 || !CAL.calDutyWet) ? 0 : Math.trunc(lim * duty / CAL.calDutyWet);
 
+  // ---------- Vorrat (Schätzung wie Firmware) ----------
+  function resPercent() {
+    if (!RES.capMl || !RES.flow) return -1;
+    return Math.round(Math.max(0, RES.capMl - RES.usedMl) * 100 / RES.capMl);
+  }
+  function setResMsg(m) { RES.msg = m; addLog(m); }
+  function resOnDryRun() {
+    if (RES.learn && RES.flow > 0 && RES.usedMl > 100) {
+      RES.capMl = Math.round(RES.usedMl / 100) * 100; RES.learn = false;
+      const m = 'Vorrat gelernt: ' + RES.capMl + ' ml (bis Trockenlauf entnommen)';
+      setResMsg(m); ntfy(3, 'potable_water', m);
+    } else if (RES.capMl > 0 && RES.usedMl < RES.capMl) RES.usedMl = RES.capMl;
+  }
+  function resAccumulate(dt) {
+    if (!T.pump) return;
+    if (RES.flowCal) { RES.flowCalDutyMs += T.dutyNow * dt / 100; return; }
+    if (T.calStep === 3) return;
+    RES.usedMl += RES.flow * T.dutyNow / 100 * dt / 1000;
+    const pct = resPercent();
+    if (pct >= 0 && RES.lowPct > 0 && !RES.lowSent && pct <= RES.lowPct) {
+      RES.lowSent = true; addLog('Vorrat fast leer');
+      ntfy(3, 'potable_water', 'Vorrat fast leer: noch ca. ' + pct + ' % (' + Math.round(Math.max(0, RES.capMl - RES.usedMl)) + ' ml)');
+    }
+  }
+
   // ---------- Pumpe ----------
   function raiseAlarm(kind, prio, tags, msg) {
     if (T.alarm) { setPump(false, msg); return; }
     T.alarm = true; T.alarmMsg = msg.slice(0, 63);
     setPump(false, msg);
+    if (kind === 'dry') resOnDryRun();
     addLog('ALARM: ' + msg);
     notifyAlarm(kind, prio, tags, msg);
   }
@@ -136,6 +165,13 @@
     T.lastStopMs = now; T.lastRefillMs = ran; T.anyRefill = true; T.pumpTodayMs += ran;
     T.refillsToday++; T.lowTimer = false;
     if (!T.isCal) { histAdd(ran); if (SIM.clogGrow) SIM.clog = Math.min(1.2, SIM.clog + SIM.clogGrow); }
+    if (RES.flowCal) {
+      RES.flowCal = false;
+      if (ran + 20 >= RES.flowCalS * 1000) {
+        RES.flowCalResultMs = RES.flowCalDutyMs;
+        setResMsg('Foerderleistung: gemessene Menge im Messbecher eintragen (Demo: ca. ' + Math.round(RES.cupMl) + ' ml im Becher)');
+      } else { RES.flowCalResultMs = 0; setResMsg('Messung Foerderleistung abgebrochen: ' + reason); }
+    }
     T.lastMeanMa = T.runN ? Math.trunc(T.runSum / T.runN) : -1;
     T.lastPeakMa = T.runN ? T.runPeak : -1;
     addLog('Pumpe AUS: ' + reason);
@@ -199,7 +235,8 @@
     T.dutyNow = (target > DUTY_MIN && ran < RAMP_MS) ? Math.trunc(DUTY_MIN + (target - DUTY_MIN) * ran / RAMP_MS) : target;
     checkCurrentRunning(ran);
     if (!T.pump) return;
-    if (ran > P.maxPumpS * 1000) { raiseAlarm('maxrun', 4, 'warning', 'Max. Pumpzeit ueberschritten'); return; }
+    if (RES.flowCal && ran >= RES.flowCalS * 1000) { setPump(false, 'Messung Foerderleistung fertig'); return; }
+    if (ran > P.maxPumpS * 1000 && !RES.flowCal) { raiseAlarm('maxrun', 4, 'warning', 'Max. Pumpzeit ueberschritten'); return; }
     if (P.maxDailyPumpS > 0 && T.pumpTodayMs + ran > P.maxDailyPumpS * 1000) {
       raiseAlarm('maxday', 4, 'warning', 'Max. Pumpzeit pro Tag ueberschritten'); return;
     }
@@ -317,9 +354,11 @@
     if (f > 0) {
       const ml = f * ML_PER_MM * dt / 1000;
       SIM.resMl = Math.max(0, SIM.resMl - ml);
-      if (!SIM.hoseOff) SIM.level += f * dt / 1000;   // Schlauch abgerutscht: Wasser landet daneben
+      if (RES.flowCal) RES.cupMl += ml;               // Messung Förderleistung: Wasser im Messbecher
+      else if (!SIM.hoseOff) SIM.level += f * dt / 1000;   // Schlauch abgerutscht: Wasser landet daneben
     }
     SIM.level = clamp(SIM.level, -5, 3);
+    resAccumulate(dt);
     T.currentMa = pumpCurrent(now - T.startMs);
     trendMax = Math.max(trendMax, T.currentMa);
     if (now - trendLast >= trendStep()) { trendLast = now; trend.push(trendMax); trendMax = 0; if (trend.length > 300) trend.shift(); }
@@ -374,14 +413,17 @@
       uptimeS: Math.floor(bootUptimeS + now / 1000), wifi: true, ssid: NET.ssid, ip: '192.168.1.50',
       rssi: -58 + Math.round(rnd(3)), ap: false, apName: 'ATO-Setup-DEMO', heap: 182000 + Math.round(rnd(2000)),
       version: FW,
-      levelMm: Math.round(SIM.level * 100) / 100, resPct: Math.round(SIM.resMl * 100 / RES_CAP_ML)
+      levelMm: Math.round(SIM.level * 100) / 100,
+      resCapMl: RES.capMl, resUsedMl: Math.round(RES.usedMl), resPct: resPercent(), resFlow: RES.flow, resLowPct: RES.lowPct,
+      resLearn: RES.learn, flowCal: RES.flowCal, flowCalS: RES.flowCalS, flowCalDone: RES.flowCalResultMs > 0, resMsg: RES.msg
     };
   }
   function config() {
     return { maxPumpS: P.maxPumpS, hysteresisS: P.hysteresisS, cooldownS: P.cooldownS, maxDailyPumpS: P.maxDailyPumpS,
              invert: P.invert, swapLed: P.swapLed, dutyPct: P.dutyPct, vin: P.vinDeciV / 10, ntfyOn: P.ntfyOn,
              ntfyTopic: P.ntfyTopic, dryLimitMa: CAL.dryLimitMa, blockLimitMa: CAL.blockLimitMa,
-             host: NET.host, ssid: NET.ssid, webPassSet: NET.webPassSet };
+             host: NET.host, ssid: NET.ssid, webPassSet: NET.webPassSet,
+             resCapMl: RES.capMl, resFlow: RES.flow, resLowPct: RES.lowPct, resLearn: RES.learn };
   }
   // Zahl wie argClamp() in main.cpp: fehlt das Feld, bleibt der alte Wert; sonst begrenzen
   function argClamp(f, name, cur, lo, hi) {
@@ -415,9 +457,20 @@
         if (modeBusy(i)) { addLog('Stufe weiter: bitte warten (Puls/Pause laeuft)'); break; }
         T.modeStart[i] = now; addLog('Sensor ' + (i + 1) + ': Stufe weiter'); break;
       }
+      case 'res_full':
+        RES.usedMl = 0; RES.lowSent = false; SIM.resMl = RES_CAP_ML;   // Demo: Kanister wirklich auffüllen
+        setResMsg('Vorrat aufgefuellt (100 %)'); break;
       default: return false;
     }
     return true;
+  }
+  function flowCalStart(sec) {
+    if (T.alarm || T.pump || T.calStep || T.sensCal) return setResMsg('Messung Foerderleistung nicht moeglich (Pumpe laeuft, Alarm oder Kalibrierung)');
+    RES.flowCalS = clamp(sec || 30, 10, 120); RES.flowCalDutyMs = 0; RES.flowCalResultMs = 0; RES.cupMl = 0; RES.flowCal = true;
+    T.ignoreSensors = true; T.isCal = true;
+    setPump(true, 'Messung Foerderleistung');
+    if (!T.pump) { RES.flowCal = false; T.isCal = false; return; }
+    setResMsg('Messung Foerderleistung laeuft (' + RES.flowCalS + ' s) ...');
   }
 
   function api(method, path, form) {
@@ -439,6 +492,7 @@
         ntfy(3, 'test_tube', 'Testnachricht vom Aquarium ATO');
         return text('Demo: Testnachricht wird nicht wirklich gesendet (siehe ntfy in der Demo-Leiste)');
       }
+      if (c === 'flowcal_start') { flowCalStart(toInt(form.get('s'))); return text('ok'); }
       return command(c) ? text('ok') : text('unbekannter Befehl', 400);
     }
     if (path === '/api/params') {
@@ -454,6 +508,23 @@
       P.dutyPct = argClamp(form, 'dutyPct', P.dutyPct, DUTY_MIN, 100);
       if (form.has('vin')) P.vinDeciV = clamp(Math.round(parseFloat(form.get('vin')) * 10) || 0, 30, 150);
       addLog('Einstellungen geaendert'); return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/reservoir') {
+      RES.capMl = clamp(toInt(form.get('capMl')), 0, 1000000);
+      RES.flow = clamp(Math.round((parseFloat(form.get('flow')) || 0) * 100), 0, 100000) / 100;
+      RES.lowPct = clamp(toInt(form.get('lowPct')), 0, 90);
+      RES.learn = form.get('learn') === '1';
+      setResMsg('Vorrat: ' + RES.capMl + ' ml, Foerderleistung ' + RES.flow.toFixed(2) + ' ml/s');
+      return text('gespeichert (Demo: nur bis zum Neuladen)');
+    }
+    if (path === '/api/flowcal') {
+      const ml = toInt(form.get('ml'));
+      if (ml <= 0) return text('Menge in ml eintragen', 400);
+      if (RES.flowCalResultMs < 1000) { setResMsg('Zuerst die Messung Foerderleistung machen'); return text('ok'); }
+      RES.flow = clamp(Math.round(ml * 100 * 1000 / RES.flowCalResultMs), 1, 100000) / 100;
+      setResMsg('Foerderleistung: ' + ml + ' ml in ' + (RES.flowCalResultMs / 1000).toFixed(1) + ' s -> ' + RES.flow.toFixed(2) + ' ml/s bei 100 %');
+      RES.flowCalResultMs = 0;
+      return text('ok');
     }
     if (path === '/api/limits') {
       CAL.dryLimitMa = clamp(toInt(form.get('dryLimitMa')), 0, 3000);
@@ -531,7 +602,7 @@
   };
   function repair() {
     SIM.unplugged = false; SIM.hoseOff = false; SIM.clog = 0; SIM.clogGrow = 0;
-    if (SIM.resMl < 6000) SIM.resMl = RES_CAP_ML;
+    if (SIM.resMl < 6000) { SIM.resMl = RES_CAP_ML; RES.usedMl = 0; RES.lowSent = false; }
   }
   function triggerRefill() {   // Pegel knapp unter Sensor 1, Pause schon vorbei: Automatik startet nach der Wartezeit
     SIM.level = Math.min(SIM.level, -0.05); T.lowTimer = false; T.lastStopMs = Math.min(T.lastStopMs, now - P.cooldownS * 1000);
@@ -539,7 +610,7 @@
   function setSpeed(v) { SIM.speed = v; trend.length = 0; trendLast = now; trendMax = 0; renderPanel(); }
   function scenario(id) {
     repair(); SIM.scen = id;
-    if (id === 'empty') { SIM.resMl = 40; triggerRefill(); }
+    if (id === 'empty') { SIM.resMl = 40; RES.usedMl = RES.capMl - 40; RES.lowSent = true; triggerRefill(); }
     if (id === 'clog') { SIM.clog = 0.25; SIM.clogGrow = 0.18; triggerRefill(); }
     if (id === 'hose') { SIM.hoseOff = true; triggerRefill(); }
     if (id === 'cable') { SIM.unplugged = true; triggerRefill(); }
@@ -687,10 +758,10 @@ input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
    <rect x="30" y="100" width="140" height="170" rx="12" fill="#0a2833" stroke="#4d7f8d" stroke-width="2"/>
    <g clip-path="url(#res)"><rect id="resW" x="30" y="150" width="140" height="130" fill="url(#wg)"/></g>
    <text id="resTxt" x="100" y="196" fill="#e8f4f6" font-size="13" text-anchor="middle"></text>
-   <rect id="pumpBody" x="74" y="236" width="52" height="26" rx="6" fill="#1d4a5a" stroke="#8fb3bd"/>
+   <rect id="pumpBody" x="62" y="234" width="76" height="30" rx="7" fill="#1d4a5a" stroke="#8fb3bd"/>
    <text x="100" y="254" fill="#e8f4f6" font-size="11" text-anchor="middle">Pumpe</text>
-   <path d="M126 249 H152 V48 H330 V112" fill="none" stroke="#2c5a68" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-   <path id="flow" d="M126 249 H152 V48 H330 V112" fill="none" stroke="#3fd0e0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0"/>
+   <path d="M138 249 H152 V48 H330 V112" fill="none" stroke="#2c5a68" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+   <path id="flow" d="M138 249 H152 V48 H330 V112" fill="none" stroke="#3fd0e0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0"/>
    <g clip-path="url(#tank)">
     <g id="wl" style="transform:translateY(120px)"><rect x="300" y="0" width="270" height="260" fill="url(#wg)"/>
      <path d="M300 0 Q330 -4 360 0 T420 0 T480 0 T540 0 T600 0" fill="none" stroke="#bff3f8" stroke-opacity=".6" stroke-width="2"/></g>
@@ -712,13 +783,13 @@ input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
   <div class="tiles">
    <div class="card"><div class="lbl">Pumpe</div><div class="val" id="pump">&ndash;</div><div class="bar"><i id="pumpBar"></i></div><div class="lbl" id="pumpInfo" style="margin-top:6px"></div></div>
    <div class="card"><div class="lbl">Pumpenstrom</div><div class="val" id="cur">&ndash;</div><div class="lbl" id="curInfo"></div></div>
-   <div class="card"><div class="lbl">Modus</div><div class="val" id="mode">&ndash;</div></div>
+   <div class="card"><div class="lbl">Vorrat (gesch&auml;tzt)</div><div class="val" id="resV">&ndash;</div><div class="bar"><i id="resBar"></i></div><div class="lbl" id="resInfo" style="margin-top:6px"></div></div>
    <div class="card"><div class="lbl">Sensoren</div><div id="s1" class="mt"></div><div id="s2"></div></div>
    <div class="card"><div class="lbl">Letztes Nachf&uuml;llen</div><div class="val" id="last">&ndash;</div><div class="lbl" id="lastDur"></div></div>
    <div class="card"><div class="lbl">Letzte 24 h</div><div class="val" id="today">&ndash;</div><div class="bar"><i id="dayBar"></i></div><div class="lbl" id="todayInfo" style="margin-top:6px"></div></div>
   </div>
  </div>
- <div class="card mt"><div class="lbl">Bedienung</div><div class="btns">
+ <div class="card mt"><div class="lbl">Bedienung &middot; Modus: <span id="mode">&ndash;</span></div><div class="btns">
   <button class="b p" onclick="cmd('refill')">Jetzt nachf&uuml;llen</button>
   <button class="b" onclick="cmd('pump_off')">Pumpe stopp</button>
   <button class="b" onclick="if(confirm('Pumpe ohne Sensoren starten? Sie stoppt nach der max. Laufzeit, per Stopp oder bei einem Alarm (auch Sicherheitssensor).'))cmd('pump_on')">Pumpe manuell an</button>
@@ -750,6 +821,28 @@ input[type=checkbox]{width:auto}.row{display:flex;gap:8px;align-items:center}
    <button class="b" id="bWet" onclick="if(confirm('Messung mit Wasser: Pumpe im Wasser, sie l&auml;uft 5 s und f&ouml;rdert dabei. Starten?'))cmd('cal_wet')">2. Messung mit Wasser</button>
    <button class="b" id="bDry" onclick="if(confirm('Messung trocken: Pumpe aus dem Wasser nehmen, sie l&auml;uft 5 s leer. Starten?'))cmd('cal_dry')">3. Messung trocken</button></div>
   <div class="msg">Die Messungen gelten f&uuml;r den eingestellten Tastgrad. Trockenlauf-Schwelle = Mitte zwischen beiden Werten, Blockade = 1,6 &times; Strom mit Wasser.</div></div>
+ <div class="card mt"><h2>Vorrat (F&uuml;llstand)</h2>
+  <div class="msg">Der F&uuml;llstand wird gesch&auml;tzt: entnommene Menge = Pumpzeit &times; F&ouml;rderleistung &times; Tastgrad. Nach dem Auff&uuml;llen &bdquo;Vorrat aufgef&uuml;llt&ldquo; dr&uuml;cken.</div>
+  <table class="mt"><tr><td>F&uuml;llstand</td><td id="rPct"></td></tr>
+  <tr><td>Inhalt</td><td id="rCap"></td></tr>
+  <tr><td>F&ouml;rderleistung</td><td id="rFlow"></td></tr>
+  <tr><td>Reicht noch</td><td id="rDays"></td></tr></table>
+  <div class="msg" id="resMsg"></div>
+  <div class="btns"><button class="b p" onclick="if(confirm('Vorrat ist voll aufgefüllt? Füllstand wird auf 100 % gesetzt.'))cmd('res_full')">Vorrat aufgef&uuml;llt (100 %)</button></div>
+  <h2 class="mt">1. Gr&ouml;&szlig;e des Vorrats</h2>
+  <form id="fr">
+   <label>Inhalt (Liter)</label><input name="capL" type="number" min="0" max="1000" step="0.1">
+   <div class="msg">Aus den Ma&szlig;en berechnen (Innenma&szlig;e in cm, H&ouml;he bis zur F&uuml;llgrenze):</div>
+   <div class="row" style="flex-wrap:wrap"><input id="dL" type="number" placeholder="L&auml;nge" min="0" style="max-width:100px"><span class="lbl">&times;</span><input id="dB" type="number" placeholder="Breite" min="0" style="max-width:100px"><span class="lbl">&times;</span><input id="dH" type="number" placeholder="H&ouml;he" min="0" style="max-width:100px"><button type="button" class="b" onclick="calcCap()">Berechnen</button></div>
+   <label class="row"><input name="learn" type="checkbox" value="1"> Gr&ouml;&szlig;e beim n&auml;chsten Leerlaufen lernen (Vorrat voll auff&uuml;llen, &bdquo;Vorrat aufgef&uuml;llt&ldquo; dr&uuml;cken, bis zum Trockenlauf-Alarm laufen lassen)</label>
+   <label>F&ouml;rderleistung bei 100 % Tastgrad (ml/s) &ndash; eintragen oder unten messen</label><input name="flow" type="number" min="0" max="1000" step="0.01">
+   <label>Warnung per ntfy bei F&uuml;llstand (%) &ndash; 0 = aus</label><input name="lowPct" type="number" min="0" max="90">
+   <div class="btns"><button class="b p">Speichern</button></div><div class="msg" id="frMsg"></div></form>
+  <h2 class="mt">2. F&ouml;rderleistung messen</h2>
+  <div class="msg">Schlauch aus dem Becken nehmen und in einen Messbecher halten. Die Pumpe l&auml;uft die eingestellte Zeit mit dem eingestellten Tastgrad (Sensoren werden ignoriert, die Menge z&auml;hlt nicht zum Verbrauch). Danach die Menge im Becher eintragen.</div>
+  <div class="row mt"><input id="fcS" type="number" min="10" max="120" value="30" style="max-width:110px"><span class="lbl">Sekunden</span><button class="b" id="bFc" onclick="flowStart()">Messung starten</button></div>
+  <div id="fcDone" style="display:none"><label>Menge im Messbecher (ml)</label><div class="row"><input id="fcMl" type="number" min="1"><button class="b p" onclick="flowSet()">&Uuml;bernehmen</button></div></div>
+ </div>
  <div class="card mt"><h2>Empfindlichkeit der Sensoren</h2>
   <div class="msg">W&auml;hrend der Sensor-Kalibrierung ist die Automatik gesperrt (Pumpe aus). Ende mit &bdquo;Fertig&ldquo;, Taster oder nach 10 min ohne Bedienung. Jeder Druck auf &bdquo;Stufe weiter&ldquo; schaltet den Sensor eine von 4 Stufen weiter; die aktuelle Stufe kann nicht ausgelesen werden.</div>
   <div class="btns"><button class="b p" id="bSc" onclick="cmd(S.sensCal?'senscal_end':'senscal_start')">Start</button></div>
@@ -820,8 +913,8 @@ function scene(){
  $('flow').setAttribute('opacity',S.pump?'1':'0');$('flow').classList.toggle('flow',!!S.pump);
  $('pumpBody').setAttribute('fill',S.pump?'#1689a8':'#1d4a5a');
  $('pumpTxt').textContent=S.pump?'Pumpe '+S.dutyNow+' %, '+amp(S.currentMa):'';
- if(typeof S.resPct=='number'){$('resW').setAttribute('y',268-1.66*S.resPct);$('resW').setAttribute('opacity','1');$('resTxt').textContent=S.resPct+' %'}
- else{$('resW').setAttribute('y',150);$('resW').setAttribute('opacity','.35');$('resTxt').textContent='nicht gemessen'}
+ if(S.resPct>=0){$('resW').setAttribute('y',268-1.66*S.resPct);$('resW').setAttribute('opacity','1');$('resTxt').textContent=S.resPct+' %'}
+ else{$('resW').setAttribute('y',150);$('resW').setAttribute('opacity','.35');$('resTxt').textContent='nicht eingerichtet'}
  $('lvlTxt').textContent=typeof S.levelMm=='number'?'Pegel '+(S.levelMm>=0?'+':'')+S.levelMm.toFixed(1).replace('.',',')+' mm zu Sensor 1':(S.s2?'Wasser bis Sensor 2':S.s1?'Wasser am Sollpegel':'Wasser unter Sollpegel')}
 function render(){
  led();scene();
@@ -856,6 +949,16 @@ function render(){
  $('bSc').textContent=S.sensCal?'Fertig':'Sensor-Kalibrierung starten';
  $('scArea').style.display=S.sensCal?'block':'none';
  $('bM1').disabled=S.modeBusy1;$('bM2').disabled=S.modeBusy2;
+const rp=S.resPct;$('resV').innerHTML=rp>=0?(rp<=S.resLowPct?'<span class="warn">'+rp+' %</span>':rp+' %'):'<span class="lbl">nicht eingerichtet</span>';
+ $('resBar').style.width=rp>=0?rp+'%':'0';$('resBar').style.background=rp>=0&&rp<=S.resLowPct?'var(--warn)':'';
+ const left=Math.max(0,S.resCapMl-S.resUsedMl),dl=daysLeft(left);
+ $('resInfo').textContent=rp>=0?'ca. '+lit(left)+' von '+lit(S.resCapMl)+(dl?', reicht ca. '+dl:''):'Kalibrierung \u2192 Vorrat';
+ $('rPct').textContent=rp>=0?rp+' % (ca. '+lit(left)+')':'nicht eingerichtet';
+ $('rCap').textContent=S.resCapMl?lit(S.resCapMl)+(S.resLearn?' \u2013 wird beim n\u00e4chsten Leerlaufen gelernt':''):(S.resLearn?'wird beim n\u00e4chsten Leerlaufen gelernt':'nicht eingetragen');
+ $('rFlow').textContent=S.resFlow>0?S.resFlow.toFixed(2).replace('.',',')+' ml/s bei 100 %'+(S.dutyPct<100?' ('+(S.resFlow*S.dutyPct/100).toFixed(2).replace('.',',')+' ml/s bei '+S.dutyPct+' %)':''):'unbekannt';
+ $('rDays').textContent=dl||'\u2013';$('resMsg').textContent=S.resMsg||'';
+ $('bFc').disabled=S.flowCal||S.pump||S.alarm||S.calStep>0;$('bFc').textContent=S.flowCal?'Messung l\u00e4uft \u2026 '+S.pumpRunS+' / '+S.flowCalS+' s':'Messung starten';
+ $('fcDone').style.display=S.flowCalDone?'block':'none';
  $('scLeft').textContent=S.sensCal?'Endet automatisch in '+dur(S.sensCalLeftS)+' ohne Bedienung.':'';
 }
 async function loadTrend(){try{const r=await fetch('/api/trend');if(!r.ok)return;const j=await r.json();TR=j.ma||[];TI=j.intervalS||1;drawTrend()}catch(e){}}
@@ -881,6 +984,12 @@ function drawHist(){$('hH').classList.toggle('on',hv=='h');$('hD').classList.tog
  $('axis').innerHTML=a.map((x,i)=>'<span>'+(hv=='h'?(i%4==3?x.h:''):esc(x.d.slice(0,2)))+'</span>').join('');
  const tn=a.reduce((s,x)=>s+x.n,0),ts=a.reduce((s,x)=>s+x.s,0);
  $('histTxt').textContent=(hv=='h'?'Letzte 24 h: ':'Letzte 7 Tage: ')+tn+' Nachfüllungen, Pumpzeit '+dur(ts)+(hv=='h'?' (je Balken eine Stunde)':' (je Balken ein Tag)')}
+const lit=ml=>(ml/1000).toFixed(ml<10000?2:1).replace('.',',')+' l';
+function daysLeft(left){if(!HI||!HI.clock||!(S.resFlow>0))return'';const sec=HI.days.reduce((a,x)=>a+x.s,0);if(!sec)return'';
+ const perDay=sec/7*S.resFlow*S.dutyPct/100;const d=left/perDay;return d>=2?Math.floor(d)+' Tage':d>=1/24?Math.round(d*24)+' h':'weniger als 1 h'}
+function calcCap(){const v=['dL','dB','dH'].map(i=>parseFloat($(i).value));if(v.some(x=>!(x>0)))return;$('fr').capL.value=(v[0]*v[1]*v[2]/1000).toFixed(1)}
+async function flowStart(){const r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({c:'flowcal_start',s:$('fcS').value})});if(!r.ok)alert('Fehler: '+await r.text());setTimeout(poll,300)}
+async function flowSet(){const r=await fetch('/api/flowcal',{method:'POST',body:new URLSearchParams({ml:$('fcMl').value})});if(!r.ok)alert(await r.text());$('fcMl').value='';setTimeout(poll,300);setTimeout(loadCfg,600)}
 async function cmd(c){const r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({c})});if(!r.ok)alert('Fehler: '+await r.text());setTimeout(poll,300)}
 async function cmdMsg(c,m){const r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({c})});$(m).textContent=await r.text()}
 async function loadLog(){const r=await fetch('/api/log');const l=await r.json();
@@ -893,20 +1002,23 @@ async function loadCfg(){const r=await fetch('/api/config');if(!r.ok)return;cons
  $('fpu').dutyPct.value=c.dutyPct;$('fpu').vin.value=c.vin;effV();
  $('fl').dryLimitMa.value=c.dryLimitMa;$('fl').blockLimitMa.value=c.blockLimitMa;
  $('fy').ntfyOn.checked=c.ntfyOn;$('fy').ntfyTopic.value=c.ntfyTopic;
- ['host','ssid'].forEach(k=>fn[k].value=c[k])}
+ ['host','ssid'].forEach(k=>fn[k].value=c[k]);
+ const fr=$('fr');fr.capL.value=c.resCapMl?(c.resCapMl/1000):'';fr.flow.value=c.resFlow||'';fr.lowPct.value=c.resLowPct;fr.learn.checked=c.resLearn}
 async function scan(){$('fnMsg').textContent='Suche ...';const r=await fetch('/api/scan');const l=await r.json();
  $('nets').innerHTML=l.map(n=>'<option value="'+n.ssid.replace(/"/g,'&quot;')+'">'+n.rssi+' dBm</option>').join('');$('fnMsg').textContent=l.length+' Netze gefunden'}
 function post(form,url,msg){form.onsubmit=async e=>{e.preventDefault();const d=new URLSearchParams(new FormData(form));
  const r=await fetch(url,{method:'POST',body:d});$(msg).textContent=await r.text();poll()}}
 post($('fp'),'/api/params','fpMsg');post($('fpu'),'/api/pump','fpuMsg');post($('fl'),'/api/limits','flMsg');
-post($('fy'),'/api/ntfy','fyMsg');post($('fn'),'/api/network','fnMsg');
+post($('fy'),'/api/ntfy','fyMsg');
+$('fr').onsubmit=async e=>{e.preventDefault();const f=$('fr');const d=new URLSearchParams({capMl:Math.round((parseFloat(f.capL.value)||0)*1000),flow:f.flow.value||'0',lowPct:f.lowPct.value||'0'});
+ if(f.learn.checked)d.append('learn','1');const r=await fetch('/api/reservoir',{method:'POST',body:d});$('frMsg').textContent=await r.text();poll()};post($('fn'),'/api/network','fnMsg');
 $('fu').onsubmit=async e=>{e.preventDefault();const f=$('fu').fw.files[0];if(!f)return;$('fuMsg').textContent='Lade hoch ...';
  const d=new FormData();d.append('fw',f);const r=await fetch('/update',{method:'POST',body:d});$('fuMsg').textContent=await r.text()};
 function show(s){document.querySelectorAll('nav button,.sec').forEach(x=>x.classList.remove('on'));
  document.querySelector('nav button[data-s='+s+']').classList.add('on');$(s).classList.add('on');
- if(s=='lg')loadLog();if(s=='cf')loadCfg()}
+ if(s=='lg')loadLog();if(s=='cf'||s=='ca')loadCfg()}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>show(b.dataset.s));
-window.cmd=cmd;window.cmdMsg=cmdMsg;window.show=show;window.scan=scan;window.effV=effV;window.drawHist=drawHist;
+window.cmd=cmd;window.cmdMsg=cmdMsg;window.calcCap=calcCap;window.flowStart=flowStart;window.flowSet=flowSet;window.show=show;window.scan=scan;window.effV=effV;window.drawHist=drawHist;
 Object.defineProperty(window,'S',{get:()=>S});Object.defineProperty(window,'hv',{get:()=>hv,set:v=>{hv=v}});
 const vis=()=>$('st').classList.contains('on');
 poll();loadTrend();loadHist();setInterval(poll,1000);
